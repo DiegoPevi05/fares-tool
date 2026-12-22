@@ -105,6 +105,22 @@ pub fn fit_ratio(r: PixelRect, (rw, rh): (u32, u32)) -> PixelRect {
     PixelRect { x: r.x + (r.w - nw) / 2, y: r.y + (r.h - nh) / 2, w: nw, h: nh }
 }
 
+/// After typing a new width (or height) into `r`, set the other side to match
+/// the ratio. Near a border the area moves to make room; if the image is too
+/// small for it, both sides shrink together.
+pub fn match_ratio(r: PixelRect, (rw, rh): (u32, u32), by_width: bool, image: [u32; 2]) -> PixelRect {
+    let ratio = rw as f64 / rh as f64;
+    let (w, h) = if by_width {
+        (r.w as f64, r.w as f64 / ratio)
+    } else {
+        (r.h as f64 * ratio, r.h as f64)
+    };
+    let shrink = (image[0] as f64 / w).min(image[1] as f64 / h).min(1.0);
+    let w = ((w * shrink).round() as u32).clamp(1, image[0]);
+    let h = ((h * shrink).round() as u32).clamp(1, image[1]);
+    PixelRect { x: r.x.min(image[0] - w), y: r.y.min(image[1] - h), w, h }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +183,18 @@ mod tests {
         let s = rect(100, 100, 50, 50);
         assert_eq!(crop(s, Grab::Handle(1, 1), pos2(900.0, 900.0), Some((1, 1))), rect(100, 100, 200, 200));
         assert_eq!(fit_ratio(rect(0, 0, 400, 300), (1, 1)), rect(50, 0, 300, 300));
+    }
+
+    #[test]
+    fn typed_size_follows_the_ratio() {
+        let image = [400, 300];
+        let wide = (16, 9);
+        assert_eq!(match_ratio(rect(10, 20, 160, 5), wide, true, image), rect(10, 20, 160, 90));
+        assert_eq!(match_ratio(rect(10, 20, 5, 90), wide, false, image), rect(10, 20, 160, 90));
+        // Moves up to make room below.
+        assert_eq!(match_ratio(rect(0, 250, 160, 5), wide, true, image), rect(0, 210, 160, 90));
+        // 400 wide would need a height of 400.
+        assert_eq!(match_ratio(rect(0, 0, 400, 5), (1, 1), true, image), rect(0, 0, 300, 300));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use tool_image::{unused_output, ImageConverter, ImageFormat};
 
-use crate::geometry::{drag_crop, drag_resize, fit_ratio, Grab, PixelRect};
+use crate::geometry::{drag_crop, drag_resize, fit_ratio, match_ratio, Grab, PixelRect};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
 use crate::theme::{self, circle_shadow, shadow, ERROR, INK, LINE, SURFACE};
 use crate::Tool;
@@ -443,23 +443,27 @@ impl Editor {
     }
 
     fn crop_fields(&mut self, ui: &mut Ui, iw: u32, ih: u32) {
+        let ratio = self.ratio;
         let c = &mut self.crop;
         egui::Grid::new("crop").num_columns(4).show(ui, |ui| {
             ui.label("X");
-            ui.add(DragValue::new(&mut c.x).range(0..=iw - 1));
+            // With a ratio, moving must not squeeze the size.
+            let (max_x, max_y) = if ratio.is_some() { (iw - c.w, ih - c.h) } else { (iw - 1, ih - 1) };
+            ui.add(DragValue::new(&mut c.x).range(0..=max_x));
             ui.label("Y");
-            ui.add(DragValue::new(&mut c.y).range(0..=ih - 1));
+            ui.add(DragValue::new(&mut c.y).range(0..=max_y));
             ui.end_row();
             c.w = c.w.min(iw - c.x);
             c.h = c.h.min(ih - c.y);
+            // With a ratio, the area moves to make room for a larger size.
+            let (max_w, max_h) = if ratio.is_some() { (iw, ih) } else { (iw - c.x, ih - c.y) };
             ui.label("Width");
-            let w = ui.add(DragValue::new(&mut c.w).range(1..=iw - c.x)).changed();
+            let w = ui.add(DragValue::new(&mut c.w).range(1..=max_w)).changed();
             ui.label("Height");
-            let h = ui.add(DragValue::new(&mut c.h).range(1..=ih - c.y)).changed();
+            let h = ui.add(DragValue::new(&mut c.h).range(1..=max_h)).changed();
             ui.end_row();
-            // Typing an exact size wins over a previously chosen ratio.
-            if w || h {
-                self.ratio = None;
+            if let (Some(r), true) = (ratio, w || h) {
+                *c = match_ratio(*c, r, w, [iw, ih]);
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -843,6 +847,26 @@ mod tests {
         assert!(!d.dir.join("a_cropped.png").exists(), "Enter in a field must not save");
         d.key(Key::Enter);
         assert_eq!(d.saved("a_cropped.png"), [300, 1312]);
+    }
+
+    #[test]
+    fn typing_a_width_keeps_the_chosen_ratio() {
+        let mut d = Driver::new("ratio", Tool::Crop);
+        d.editor.ratio = Some((16, 9));
+        d.editor.crop = fit_ratio(d.editor.crop, (16, 9));
+        d.settle();
+        let corner = d.image().min + vec2(0.0, d.editor.crop.y as f32 * d.image().height() / 1312.0);
+        d.click(corner);
+        let r = d.ctx.memory(|m| m.area_rect("values")).unwrap();
+        d.click(r.min + vec2(78.0, 42.0));
+        assert!(d.ctx.wants_keyboard_input(), "width field not under the pointer");
+        d.send(vec![Event::Text("320".into())]);
+        d.key(Key::Enter);
+        d.settle();
+        assert_eq!(d.editor.ratio, Some((16, 9)));
+        assert_eq!((d.editor.crop.w, d.editor.crop.h), (320, 180));
+        d.key(Key::Enter);
+        assert_eq!(d.saved("a_cropped.png"), [320, 180]);
     }
 
     #[test]
