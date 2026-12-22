@@ -1,30 +1,24 @@
-# Windows Explorer "Open with Fares (Sunflower)" Context Menu Installer
+# Adds "Fares Tools (Sunflower)" to the Explorer right-click menu of image files.
+# Build first:  cargo build --release -p fares-gui
 
 param(
-    [string]$ExePath = ""
+    [string]$ExePath = "$PSScriptRoot\..\target\release\fares-gui.exe"
 )
 
 $ErrorActionPreference = "Stop"
 
-$wslLinuxPath = "/home/fares00/documents/projects/fares/target/debug/fares-gui"
-# wslg.exe launches Linux GUI apps without opening a black console window on Windows!
-$CommandStr = "wslg.exe -e bash -lc `"$wslLinuxPath '`$(wslpath -u '%1')'`""
+if (-not (Test-Path -LiteralPath $ExePath)) {
+    throw "Not found: $ExePath. Run: cargo build --release -p fares-gui"
+}
+$exe = (Resolve-Path -LiteralPath $ExePath).ProviderPath
+$command = "`"$exe`" `"%1`""
 
-$Extensions = @(".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff")
-
-foreach ($ext in $Extensions) {
-    $regBase = "HKCU:\Software\Classes\SystemFileAssociations\$ext\shell\FaresSunflower"
-    New-Item -Path $regBase -Force | Out-Null
-    Set-ItemProperty -Path $regBase -Name "(Default)" -Value "🌻 Fares Tools (Sunflower)"
-    New-Item -Path "$regBase\command" -Force | Out-Null
-    Set-ItemProperty -Path "$regBase\command" -Name "(Default)" -Value $CommandStr
+foreach ($ext in ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff") {
+    $key = "HKCU:\Software\Classes\SystemFileAssociations\$ext\shell\FaresSunflower"
+    New-Item -Path "$key\command" -Force | Out-Null
+    Set-ItemProperty -Path $key -Name "(Default)" -Value "Fares Tools (Sunflower)"
+    Set-ItemProperty -Path $key -Name "Icon" -Value $exe
+    Set-ItemProperty -Path "$key\command" -Name "(Default)" -Value $command
 }
 
-$starBase = "HKCU:\Software\Classes\*\shell\FaresSunflower"
-New-Item -Path $starBase -Force | Out-Null
-Set-ItemProperty -Path $starBase -Name "(Default)" -Value "🌻 Fares Tools (Sunflower)"
-New-Item -Path "$starBase\command" -Force | Out-Null
-Set-ItemProperty -Path "$starBase\command" -Name "(Default)" -Value $CommandStr
-
-Write-Host "✅ Installed '🌻 Fares Tools (Sunflower)' into Windows Explorer right-click menu!"
-Write-Host "Command configured: $CommandStr"
+Write-Host "Installed. Command: $command"

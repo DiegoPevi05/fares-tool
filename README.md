@@ -9,21 +9,47 @@ Suite of small tools with a shared core, CLI, and radial "Sunflower" GUI.
 - `crates/fares-cli`  – CLI binary `fares` (one subcommand per tool)
 - `crates/fares-gui`  – `eframe`/`egui` GUI with the radial **FARES** sunflower menu
 
-## Run the GUI (Sunflower Menu)
+## Run on Windows
 
-```bash
-cargo run -p fares-gui -- ./tests/data/diego_vertical_video_sc.png
+Needs [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools.
+
+```powershell
+cargo build --release -p fares-gui
+.\target\release\fares-gui.exe
 ```
 
-- **Right-click** anywhere on the image canvas to open the **FARES** sunflower radial menu at your cursor.
-- **Left-click a petal**:
-  - **Convert**: Pick target format (`PNG`, `JPG`, `WebP`, `BMP`, `GIF`, `TIFF`) and output filename/path.
-  - **Resize**: Set pixel width/height, choose an aspect ratio preset (`Original`, `Free`, `1:1`, `16:9`, `4:3`, `3:2`, `9:16`) or enter a **Custom Ratio** (`W : H`), and save.
-  - **Crop**: Drag directly on the image with the left mouse button to select the crop box (with optional aspect ratio lock) and save.
+The menu opens once, then Fares waits in the background:
 
-## Windows Explorer Right-Click Integration
+- **Ctrl+Alt+F** opens the menu around the mouse, in any program. Press it again, press Esc, or click elsewhere to close it.
+- **Hover or click** a category (Image) to open its options. Hover or click the center to go back.
+- **Click** a tool to use it. Crop, Resize and Convert open the image selected in Explorer, or ask for a file.
+- **Settings** is the center of the main menu.
+- **Settings > Shortcut** changes the shortcut to another key combination or a mouse button (middle or side buttons). It is saved in `%APPDATA%\fares\shortcut.txt`.
+- **Settings > Quit** stops Fares.
 
-Run `scripts/install-windows-context-menu.ps1` in Windows PowerShell to add **"🌻 Open with Fares"** when right-clicking any image file in Windows File Explorer.
+Other ways to start it:
+
+```powershell
+fares-gui.exe photo.png               # image menu for one file
+fares-gui.exe --tool crop photo.png   # straight to the editor
+fares-gui.exe --settings              # choose the shortcut
+```
+
+The editor shows only the image and is used with the mouse:
+
+- **Drag** corners or edges to crop or resize. When cropping, drag on the image to draw a new area.
+- **Click a corner** for exact X, Y, width, height, ratio and file format.
+- **Bottom button** (or Enter) saves a new file next to the original, which is never changed. The editor continues with the new file.
+- **Right-click** to switch tools, **Esc** to close.
+
+On Linux only the editor is available.
+
+To add menu options, edit `items` in `crates/fares-gui/src/radial.rs`.
+
+### Explorer right-click menu
+
+`scripts/install-windows-context-menu.ps1` adds **Fares Tools (Sunflower)** to image files, using the release build.
+(`scripts/install-windows.sh` is the older variant that runs the Linux build through WSL.)
 
 ## Run the CLI
 

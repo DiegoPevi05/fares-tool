@@ -1,0 +1,891 @@
+//! Image editor: a frameless window with just the image. Crop and resize by
+//! dragging handles; clicking a corner opens exact values and the file format.
+
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, pos2, vec2, Align2, Area, Color32, ColorImage, CursorIcon, DragValue, FontId, Id, Key,
+    Order, Pos2, Rect, ResizeDirection, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui,
+    Vec2, ViewportCommand,
+};
+use tool_image::{unused_output, ImageConverter, ImageFormat};
+
+use crate::geometry::{drag_crop, drag_resize, fit_ratio, Grab, PixelRect};
+use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
+use crate::theme::{self, circle_shadow, shadow, ERROR, INK, LINE, SURFACE};
+use crate::Tool;
+
+const BAR: f32 = 32.0;
+/// Space around the image so its corner handles are easy to grab.
+const MARGIN: f32 = 20.0;
+const MIN_SIZE: Vec2 = vec2(400.0, 440.0);
+const MAX_PIXELS: u32 = 16384;
+const HANDLE_REACH: f32 = 14.0;
+const TOAST_SECONDS: f64 = 5.0;
+
+const CORNERS: [(i8, i8); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
+const EDGES: [(i8, i8); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+const RATIOS: [(&str, Option<(u32, u32)>); 7] = [
+    ("Free", None),
+    ("1:1", Some((1, 1))),
+    ("16:9", Some((16, 9))),
+    ("9:16", Some((9, 16))),
+    ("4:3", Some((4, 3))),
+    ("3:4", Some((3, 4))),
+    ("3:2", Some((3, 2))),
+];
+
+pub fn run(file: Option<PathBuf>, tool: Option<Tool>) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Fares")
+            .with_inner_size([920.0, 680.0])
+            .with_min_inner_size(MIN_SIZE)
+            .with_decorations(false),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Fares",
+        options,
+        Box::new(move |cc| Ok(Box::new(Editor::new(&cc.egui_ctx, file, tool)))),
+    )
+}
+
+struct Loaded {
+    path: PathBuf,
+    size: [u32; 2],
+    source_format: ImageFormat,
+    texture: TextureHandle,
+}
+
+struct Drag {
+    grab: Grab,
+    from: Pos2,
+    crop: PixelRect,
+    size: [u32; 2],
+    /// Screen pixels per image pixel, frozen so the image does not refit mid-drag.
+    scale: f32,
+}
+
+/// Exact-values box, opened by clicking a corner.
+struct Popup {
+    pos: Pos2,
+    pivot: Align2,
+}
+
+struct Editor {
+    loaded: Option<Loaded>,
+    tool: Tool,
+    menu: Option<RadialMenu>,
+    /// Where the ring was opened; None = centered
+    menu_pos: Option<Pos2>,
+    crop: PixelRect,
+    ratio: Option<(u32, u32)>,
+    size: [u32; 2],
+    keep_ratio: bool,
+    format: ImageFormat,
+    drag: Option<Drag>,
+    popup: Option<Popup>,
+    /// (ok, text, time it appeared)
+    toast: Option<(bool, String, f64)>,
+    window_fitted: bool,
+}
+
+impl Editor {
+    fn new(ctx: &egui::Context, file: Option<PathBuf>, tool: Option<Tool>) -> Self {
+        ctx.set_theme(egui::Theme::Light);
+        ctx.set_visuals(theme::visuals());
+
+        let mut app = Self {
+            loaded: None,
+            tool: tool.unwrap_or(Tool::Crop),
+            menu: None,
+            menu_pos: None,
+            crop: PixelRect { x: 0, y: 0, w: 1, h: 1 },
+            ratio: None,
+            size: [1, 1],
+            keep_ratio: true,
+            format: ImageFormat::Png,
+            drag: None,
+            popup: None,
+            toast: None,
+            window_fitted: false,
+        };
+        if let Some(path) = file {
+            if app.load(ctx, path) {
+                if tool.is_none() {
+                    app.menu = Some(RadialMenu::new(Ring::Image, 0.0));
+                }
+                app.say(ctx, true, "Click a corner for exact values  ·  Right-click for tools");
+            }
+        }
+        app
+    }
+
+    fn say(&mut self, ctx: &egui::Context, ok: bool, text: impl Into<String>) {
+        self.toast = Some((ok, text.into(), ctx.input(|i| i.time)));
+    }
+
+    fn load(&mut self, ctx: &egui::Context, path: PathBuf) -> bool {
+        let format = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(|e| e.parse::<ImageFormat>().ok());
+        let Some(source_format) = format else {
+            self.say(ctx, false, "Not a supported image (png, jpg, webp, bmp, gif, tiff)");
+            return false;
+        };
+        let max_side = ctx.input(|i| i.max_texture_side).min(4096) as u32;
+        match ImageConverter::load_preview(&path, max_side) {
+            Ok(p) => {
+                let pixels = ColorImage::from_rgba_unmultiplied(p.preview_size, &p.rgba);
+                let texture = ctx.load_texture("image", pixels, TextureOptions::LINEAR);
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                ctx.send_viewport_cmd(ViewportCommand::Title(name));
+                self.loaded = Some(Loaded { path, size: [p.width, p.height], source_format, texture });
+                self.start(self.tool);
+                true
+            }
+            Err(e) => {
+                self.say(ctx, false, e.to_string());
+                false
+            }
+        }
+    }
+
+    /// Switch to `tool` with fresh settings for the current image.
+    fn start(&mut self, tool: Tool) {
+        let Some(l) = &self.loaded else { return };
+        self.tool = tool;
+        self.crop = PixelRect { x: 0, y: 0, w: l.size[0], h: l.size[1] };
+        self.size = l.size;
+        self.ratio = None;
+        self.keep_ratio = true;
+        self.drag = None;
+        self.popup = None;
+        self.format = match (tool, l.source_format) {
+            (Tool::Convert, ImageFormat::Png) => ImageFormat::Jpeg,
+            (Tool::Convert, _) => ImageFormat::Png,
+            (_, own) => own,
+        };
+    }
+
+    fn save(&mut self, ctx: &egui::Context) {
+        let Some(l) = &self.loaded else { return };
+        let suffix = match self.tool {
+            Tool::Crop => "cropped",
+            Tool::Resize => "resized",
+            Tool::Convert => "converted",
+        };
+        let out = unused_output(&l.path, suffix, self.format);
+        let (converter, c) = (ImageConverter::new(), self.crop);
+        let result = match self.tool {
+            Tool::Crop => converter.crop(&l.path, c.x, c.y, c.w, c.h, Some(&out)),
+            Tool::Resize => {
+                let [w, h] = self.size;
+                converter.resize(&l.path, Some(w), Some(h), true, Some(&out))
+            }
+            Tool::Convert => converter.convert(&l.path, self.format, Some(&out)),
+        };
+        match result {
+            // Continue on the result, so crop + resize can be chained.
+            Ok(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if self.load(ctx, path) {
+                    self.say(ctx, true, format!("Saved {name}"));
+                }
+            }
+            Err(e) => self.say(ctx, false, e.to_string()),
+        }
+    }
+
+    /// Once: make the window hug the image, centered on the monitor.
+    fn fit_window(&mut self, ctx: &egui::Context) {
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        let (false, Some(l), Some(monitor)) = (self.window_fitted, &self.loaded, monitor) else {
+            return;
+        };
+        self.window_fitted = true;
+        let chrome = vec2(2.0 * MARGIN, 2.0 * MARGIN + BAR);
+        let room = monitor * 0.85 - chrome;
+        let image = vec2(l.size[0] as f32, l.size[1] as f32) / ctx.pixels_per_point();
+        let scale = (room.x / image.x).min(room.y / image.y).min(1.0);
+        let window = (image * scale + chrome).max(MIN_SIZE).round();
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(window));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(((monitor - window) / 2.0).to_pos2()));
+    }
+}
+
+impl eframe::App for Editor {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+impl Editor {
+    fn frame(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        self.fit_window(ctx);
+        // While a number is being typed, Enter only confirms that number.
+        let enter = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Enter));
+
+        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
+            self.menu = None;
+            self.load(ctx, path);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(SURFACE))
+            .show(ctx, |ui| {
+                let window = ui.max_rect();
+                let mut canvas = window;
+                canvas.min.y += BAR;
+                self.canvas(ui, canvas);
+                if let Some(menu) = &mut self.menu {
+                    ui.painter().rect_filled(canvas, 0.0, Color32::from_white_alpha(170));
+                    // MIN_SIZE guarantees the ring fits.
+                    let center = canvas.shrink(DISC).clamp(self.menu_pos.unwrap_or(canvas.center()));
+                    match menu.show(ui, center) {
+                        Outcome::Chosen(Action::Tool(tool)) => {
+                            self.menu = None;
+                            self.start(tool);
+                        }
+                        Outcome::Dismissed => self.menu = None,
+                        _ => {}
+                    }
+                }
+                window_chrome(ui, window);
+            });
+
+        if self.menu.is_none() && self.loaded.is_some() {
+            self.show_popup(ctx);
+            if self.show_save_button(ctx) || enter {
+                self.save(ctx);
+            }
+        }
+        self.show_toast(ctx);
+    }
+
+    /// Draw the image and handle dragging, corner clicks and right-click.
+    fn canvas(&mut self, ui: &mut Ui, canvas: Rect) {
+        let Some(l) = &self.loaded else {
+            ui.painter().text(
+                canvas.center(),
+                Align2::CENTER_CENTER,
+                "Drop an image here",
+                FontId::proportional(16.0),
+                Color32::GRAY,
+            );
+            return;
+        };
+        let original = vec2(l.size[0] as f32, l.size[1] as f32);
+        let texture = l.texture.id();
+        let area = canvas.shrink(MARGIN);
+        // Small images are enlarged a little so their handles stay usable.
+        let limit = (240.0 / original.max_elem()).max(1.0 / ui.ctx().pixels_per_point());
+        let fit = |s: Vec2| (area.width() / s.x).min(area.height() / s.y).min(limit);
+
+        // When resizing, the picture shows the new size at the original's
+        // scale, until it outgrows the window.
+        let shown = match self.tool {
+            Tool::Resize => vec2(self.size[0] as f32, self.size[1] as f32),
+            _ => original,
+        };
+        let scale = self.drag.as_ref().map_or(fit(original).min(fit(shown)), |d| d.scale);
+        let image = Rect::from_center_size(area.center(), shown * scale);
+        let selection = match self.tool {
+            Tool::Crop => Rect::from_min_size(
+                image.min + vec2(self.crop.x as f32, self.crop.y as f32) * scale,
+                vec2(self.crop.w as f32, self.crop.h as f32) * scale,
+            ),
+            _ => image,
+        };
+
+        let painter = ui.painter().with_clip_rect(canvas);
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        painter.add(shadow(16.0, 0.35).as_shape(image, 0.0));
+        painter.image(texture, image, uv, Color32::WHITE);
+        if self.menu.is_some() {
+            return;
+        }
+
+        let resp = ui.interact(canvas, Id::new("canvas"), Sense::click_and_drag());
+        let handles = self.handles();
+        let handle_at = |p: Pos2| {
+            handles
+                .iter()
+                .copied()
+                .find(|&h| handle_pos(selection, h).distance(p) <= HANDLE_REACH)
+        };
+        let whole = [self.crop.w as f32, self.crop.h as f32] == [original.x, original.y];
+        let tool = self.tool;
+        let grab_at = |p: Pos2| match (handle_at(p), tool) {
+            (Some(h), Tool::Crop | Tool::Resize) => Some(Grab::Handle(h.0, h.1)),
+            (None, Tool::Crop) if image.contains(p) => {
+                Some(if selection.contains(p) && !whole { Grab::Move } else { Grab::New })
+            }
+            _ => None,
+        };
+
+        if resp.secondary_clicked() {
+            self.popup = None;
+            self.menu_pos = resp.interact_pointer_pos();
+            self.menu = Some(RadialMenu::new(Ring::Image, ui.input(|i| i.time)));
+            return;
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(from) = ui.input(|i| i.pointer.press_origin()) {
+                self.drag = grab_at(from)
+                    .map(|grab| Drag { grab, from, crop: self.crop, size: self.size, scale });
+                self.popup = None;
+            }
+        }
+        if let (Some(d), Some(to)) = (&self.drag, resp.interact_pointer_pos()) {
+            match self.tool {
+                Tool::Crop => {
+                    let px = |p: Pos2| ((p - image.min) / d.scale).to_pos2();
+                    self.crop = drag_crop(d.crop, d.grab, px(d.from), px(to), original, self.ratio);
+                }
+                Tool::Resize => {
+                    if let Grab::Handle(sx, sy) = d.grab {
+                        let delta = (to - d.from) / d.scale;
+                        self.size = drag_resize(d.size, (sx, sy), delta, self.keep_ratio, MAX_PIXELS);
+                    }
+                }
+                Tool::Convert => {}
+            }
+        }
+        if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            self.drag = None;
+        }
+        if resp.clicked() {
+            let corner = resp
+                .interact_pointer_pos()
+                .and_then(handle_at)
+                .filter(|h| CORNERS.contains(h));
+            self.popup = corner.map(|h| {
+                let inward = vec2(-h.0 as f32, -h.1 as f32) * 16.0;
+                Popup { pos: handle_pos(selection, h) + inward, pivot: pivot(h) }
+            });
+        }
+        let grab = self.drag.as_ref().map(|d| d.grab);
+        if let Some(grab) = grab.or_else(|| resp.hover_pos().and_then(grab_at)) {
+            ui.ctx().set_cursor_icon(cursor(grab));
+        }
+
+        if self.tool == Tool::Crop {
+            let shade = Color32::from_white_alpha(175);
+            let (i, s) = (image, selection);
+            for r in [
+                Rect::from_min_max(i.min, pos2(i.max.x, s.min.y)),
+                Rect::from_min_max(pos2(i.min.x, s.max.y), i.max),
+                Rect::from_min_max(pos2(i.min.x, s.min.y), pos2(s.min.x, s.max.y)),
+                Rect::from_min_max(pos2(s.max.x, s.min.y), pos2(i.max.x, s.max.y)),
+            ] {
+                painter.rect_filled(r, 0.0, shade);
+            }
+            if self.drag.is_some() {
+                let line = Stroke::new(1.0_f32, Color32::from_white_alpha(80));
+                for t in [1.0 / 3.0, 2.0 / 3.0] {
+                    painter.vline(s.left() + s.width() * t, s.y_range(), line);
+                    painter.hline(s.x_range(), s.top() + s.height() * t, line);
+                }
+            }
+        }
+        // Black next to white stays visible on any picture.
+        painter.rect_stroke(selection.expand(1.0), 0.0, Stroke::new(1.0_f32, INK));
+        painter.rect_stroke(selection, 0.0, Stroke::new(1.0_f32, SURFACE));
+        let hot = resp.hover_pos().and_then(handle_at);
+        for h in handles {
+            let radius = if hot == Some(h) { 8.0 } else if CORNERS.contains(&h) { 6.0 } else { 4.0 };
+            circle_shadow(&painter, handle_pos(selection, h), radius, 8.0, 0.6);
+            painter.circle_filled(handle_pos(selection, h), radius, SURFACE);
+        }
+    }
+
+    /// Edges change one side only, so they are hidden while the ratio is fixed.
+    fn handles(&self) -> Vec<(i8, i8)> {
+        let edges = match self.tool {
+            Tool::Crop => self.ratio.is_none(),
+            Tool::Resize => true,
+            Tool::Convert => false,
+        };
+        CORNERS.into_iter().chain(EDGES.into_iter().filter(|_| edges)).collect()
+    }
+
+    fn show_popup(&mut self, ctx: &egui::Context) {
+        let (Some(popup), Some(l)) = (&self.popup, &self.loaded) else { return };
+        let [iw, ih] = l.size;
+        Area::new(Id::new("values"))
+            .order(Order::Foreground)
+            .pivot(popup.pivot)
+            .fixed_pos(popup.pos)
+            .show(ctx, |ui| {
+                theme::panel().show(ui, |ui| {
+                    ui.set_max_width(250.0);
+                    match self.tool {
+                        Tool::Crop => self.crop_fields(ui, iw, ih),
+                        Tool::Resize => self.resize_fields(ui, iw, ih),
+                        Tool::Convert => {}
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for f in ImageFormat::ALL {
+                            ui.selectable_value(&mut self.format, f, f.label());
+                        }
+                    });
+                });
+            });
+    }
+
+    fn crop_fields(&mut self, ui: &mut Ui, iw: u32, ih: u32) {
+        let c = &mut self.crop;
+        egui::Grid::new("crop").num_columns(4).show(ui, |ui| {
+            ui.label("X");
+            ui.add(DragValue::new(&mut c.x).range(0..=iw - 1));
+            ui.label("Y");
+            ui.add(DragValue::new(&mut c.y).range(0..=ih - 1));
+            ui.end_row();
+            c.w = c.w.min(iw - c.x);
+            c.h = c.h.min(ih - c.y);
+            ui.label("Width");
+            let w = ui.add(DragValue::new(&mut c.w).range(1..=iw - c.x)).changed();
+            ui.label("Height");
+            let h = ui.add(DragValue::new(&mut c.h).range(1..=ih - c.y)).changed();
+            ui.end_row();
+            // Typing an exact size wins over a previously chosen ratio.
+            if w || h {
+                self.ratio = None;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (label, ratio) in RATIOS {
+                if ui.selectable_label(self.ratio == ratio, label).clicked() {
+                    self.ratio = ratio;
+                    if let Some(r) = ratio {
+                        self.crop = fit_ratio(self.crop, r);
+                    }
+                }
+            }
+        });
+        ui.separator();
+    }
+
+    fn resize_fields(&mut self, ui: &mut Ui, iw: u32, ih: u32) {
+        let scaled = |v: u32, num: u32, den: u32| {
+            let v = (v as f64 * num as f64 / den as f64).round() as u32;
+            v.clamp(1, MAX_PIXELS)
+        };
+        ui.horizontal(|ui| {
+            let [w, h] = &mut self.size;
+            ui.label("Width");
+            if ui.add(DragValue::new(w).range(1..=MAX_PIXELS)).changed() && self.keep_ratio {
+                *h = scaled(*w, ih, iw);
+            }
+            ui.label("Height");
+            if ui.add(DragValue::new(h).range(1..=MAX_PIXELS)).changed() && self.keep_ratio {
+                *w = scaled(*h, iw, ih);
+            }
+        });
+        ui.horizontal(|ui| {
+            for percent in [25, 50, 100, 200] {
+                if ui.button(format!("{percent}%")).clicked() {
+                    self.size = [scaled(iw, percent, 100), scaled(ih, percent, 100)];
+                }
+            }
+        });
+        if ui.checkbox(&mut self.keep_ratio, "Keep proportions").changed() && self.keep_ratio {
+            self.size[1] = scaled(self.size[0], ih, iw);
+        }
+        ui.separator();
+    }
+
+    /// The only permanent control: what will be saved, and the button to do it.
+    /// Returns true when clicked.
+    fn show_save_button(&mut self, ctx: &egui::Context) -> bool {
+        let format = self.format.label();
+        let text = match self.tool {
+            Tool::Crop => format!("Crop  {} × {}  {format}", self.crop.w, self.crop.h),
+            Tool::Resize => format!("Resize  {} × {}  {format}", self.size[0], self.size[1]),
+            Tool::Convert => format!("Convert to {format}"),
+        };
+        // Out of the way while dragging.
+        if self.drag.is_some() {
+            return false;
+        }
+        Area::new(Id::new("save"))
+            .order(Order::Middle)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -MARGIN - 14.0))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    if self.tool == Tool::Convert && self.popup.is_none() {
+                        theme::panel().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for f in ImageFormat::ALL {
+                                    ui.selectable_value(&mut self.format, f, f.label());
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                    let text = RichText::new(text).size(15.0).strong().color(INK);
+                    ui.spacing_mut().button_padding.x = 18.0;
+                    let button = egui::Button::new(text).fill(SURFACE).rounding(18.0);
+                    egui::Frame::none()
+                        .rounding(18.0)
+                        .shadow(shadow(18.0, 0.45))
+                        .show(ui, |ui| {
+                            let button = button
+                                .min_size(vec2(150.0, 36.0))
+                                .wrap_mode(egui::TextWrapMode::Extend);
+                            ui.add(button).clicked()
+                        })
+                        .inner
+                })
+                .inner
+            })
+            .inner
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some((ok, text, since)) = &self.toast else { return };
+        let left = TOAST_SECONDS - (ctx.input(|i| i.time) - since);
+        // Never cover what the user is working on.
+        if left <= 0.0 || self.popup.is_some() || self.drag.is_some() {
+            self.toast = None;
+            return;
+        }
+        Area::new(Id::new("toast"))
+            .order(Order::Tooltip)
+            .interactable(false)
+            .anchor(Align2::CENTER_TOP, vec2(0.0, BAR + 10.0))
+            .show(ctx, |ui| {
+                theme::panel().show(ui, |ui| {
+                    let color = if *ok { INK } else { ERROR };
+                    ui.label(RichText::new(text).color(color));
+                });
+            });
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
+}
+
+fn handle_pos(r: Rect, (sx, sy): (i8, i8)) -> Pos2 {
+    r.center() + vec2(sx as f32 * r.width(), sy as f32 * r.height()) / 2.0
+}
+
+/// Grow the popup from the clicked corner towards the inside of the image.
+fn pivot(corner: (i8, i8)) -> Align2 {
+    match corner {
+        (-1, -1) => Align2::LEFT_TOP,
+        (1, -1) => Align2::RIGHT_TOP,
+        (1, 1) => Align2::RIGHT_BOTTOM,
+        _ => Align2::LEFT_BOTTOM,
+    }
+}
+
+fn cursor(grab: Grab) -> CursorIcon {
+    match grab {
+        Grab::Handle(0, _) => CursorIcon::ResizeVertical,
+        Grab::Handle(_, 0) => CursorIcon::ResizeHorizontal,
+        Grab::Handle(a, b) if a == b => CursorIcon::ResizeNwSe,
+        Grab::Handle(..) => CursorIcon::ResizeNeSw,
+        Grab::Move => CursorIcon::Move,
+        Grab::New => CursorIcon::Crosshair,
+    }
+}
+
+/// Minimize, maximize, close; drag the top strip to move, the borders to resize.
+fn window_chrome(ui: &mut Ui, window: Rect) {
+    let ctx = ui.ctx().clone();
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let toggle = ViewportCommand::Maximized(!maximized);
+
+    let bar = Rect::from_min_size(window.min, vec2(window.width(), BAR));
+    let strip = ui.interact(bar, Id::new("bar"), Sense::click_and_drag());
+    let edge = if maximized { None } else { window_edge(&ctx, window) };
+    if let Some(direction) = edge {
+        ctx.set_cursor_icon(match direction {
+            ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
+            ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
+            ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
+            _ => CursorIcon::ResizeNeSw,
+        });
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    } else if strip.double_clicked() {
+        ctx.send_viewport_cmd(toggle.clone());
+    } else if strip.drag_started_by(egui::PointerButton::Primary) {
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+
+    // Without it a white window has no visible border on a white background.
+    ui.painter().rect_stroke(window.shrink(0.5), 0.0, Stroke::new(1.0_f32, LINE));
+
+    let commands = [ViewportCommand::Close, toggle, ViewportCommand::Minimized(true)];
+    for (i, command) in commands.into_iter().enumerate() {
+        let size = vec2(44.0, BAR);
+        let min = pos2(bar.right() - size.x * (i + 1) as f32, bar.top());
+        let rect = Rect::from_min_size(min, size);
+        let resp = ui.interact(rect, Id::new(("window button", i)), Sense::click());
+        if resp.hovered() {
+            let fill = if i == 0 { Color32::from_rgb(196, 43, 28) } else { Color32::from_black_alpha(18) };
+            ui.painter().rect_filled(rect, 0.0, fill);
+        }
+        let ink = if i == 0 && resp.hovered() { SURFACE } else { INK };
+        let line = Stroke::new(1.2_f32, ink);
+        let icon = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
+        match i {
+            0 => {
+                ui.painter().line_segment([icon.left_top(), icon.right_bottom()], line);
+                ui.painter().line_segment([icon.right_top(), icon.left_bottom()], line);
+            }
+            1 => {
+                ui.painter().rect_stroke(icon, 1.0, line);
+            }
+            _ => {
+                ui.painter().hline(icon.x_range(), icon.center().y, line);
+            }
+        }
+        if resp.clicked() {
+            ctx.send_viewport_cmd(command);
+        }
+    }
+}
+
+fn window_edge(ctx: &egui::Context, window: Rect) -> Option<ResizeDirection> {
+    let p = ctx.input(|i| i.pointer.hover_pos())?;
+    let near = 5.0;
+    let west = p.x < window.left() + near;
+    let east = p.x > window.right() - near;
+    let north = p.y < window.top() + near;
+    let south = p.y > window.bottom() - near;
+    Some(match (north, south, west, east) {
+        (true, _, true, _) => ResizeDirection::NorthWest,
+        (true, _, _, true) => ResizeDirection::NorthEast,
+        (_, true, true, _) => ResizeDirection::SouthWest,
+        (_, true, _, true) => ResizeDirection::SouthEast,
+        (true, ..) => ResizeDirection::North,
+        (_, true, ..) => ResizeDirection::South,
+        (_, _, true, _) => ResizeDirection::West,
+        (_, _, _, true) => ResizeDirection::East,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton, RawInput, ViewportId};
+
+    const WINDOW: Vec2 = vec2(543.0, 918.0);
+
+    /// Runs the editor without a window, on a copy of a test image, feeding
+    /// it the same events a real mouse and keyboard produce.
+    struct Driver {
+        ctx: egui::Context,
+        editor: Editor,
+        dir: PathBuf,
+        time: f64,
+        commands: Vec<ViewportCommand>,
+    }
+
+    impl Driver {
+        fn new(name: &str, tool: Tool) -> Self {
+            let dir = std::env::temp_dir().join(format!("fares-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("a.png");
+            let source = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/diego_vertical_video_sc.png");
+            std::fs::copy(source, &file).unwrap();
+            let ctx = egui::Context::default();
+            let editor = Editor::new(&ctx, Some(file), Some(tool));
+            let mut d = Self { ctx, editor, dir, time: 0.0, commands: vec![] };
+            assert_eq!(d.editor.loaded.as_ref().unwrap().size, [780, 1312]);
+            d.settle();
+            d
+        }
+
+        fn send(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let editor = &mut self.editor;
+            let out = self.ctx.run(input, |ctx| editor.frame(ctx));
+            self.commands.extend(out.viewport_output[&ViewportId::ROOT].commands.clone());
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..10 {
+                self.send(vec![]);
+            }
+        }
+
+        fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+            self.send(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+        }
+
+        fn click_with(&mut self, pos: Pos2, button: PointerButton) {
+            self.send(vec![Event::PointerMoved(pos)]);
+            self.button(pos, button, true);
+            self.button(pos, button, false);
+            self.settle();
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.click_with(pos, PointerButton::Primary);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.send(vec![Event::PointerMoved(from)]);
+            self.button(from, PointerButton::Primary, true);
+            for i in 1..=5 {
+                self.send(vec![Event::PointerMoved(from + (to - from) * (i as f32 / 5.0))]);
+            }
+            self.button(to, PointerButton::Primary, false);
+            self.settle();
+        }
+
+        fn key(&mut self, key: Key) {
+            let event = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            self.send(vec![event(true), event(false)]);
+        }
+
+        /// The whole image as drawn in the window.
+        fn image(&self) -> Rect {
+            let area = Rect::from_min_max(pos2(0.0, BAR), WINDOW.to_pos2()).shrink(MARGIN);
+            let scale = (area.width() / 780.0).min(area.height() / 1312.0);
+            Rect::from_center_size(area.center(), vec2(780.0, 1312.0) * scale)
+        }
+
+        fn save_button(&self) -> Pos2 {
+            self.ctx.memory(|m| m.area_rect("save")).unwrap().center_bottom() - vec2(0.0, 15.0)
+        }
+
+        fn saved(&self, name: &str) -> [u32; 2] {
+            let p = ImageConverter::load_preview(&self.dir.join(name), 4096).unwrap();
+            [p.width, p.height]
+        }
+
+        fn closed(&self) -> bool {
+            self.commands.contains(&ViewportCommand::Close)
+        }
+    }
+
+    impl Drop for Driver {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn crop_with_the_mouse_only() {
+        let mut d = Driver::new("crop", Tool::Crop);
+        let image = d.image();
+        d.drag(image.min, image.center());
+        let c = d.editor.crop;
+        assert!(c.x.abs_diff(390) <= 1 && c.y.abs_diff(656) <= 1, "{c:?}");
+        // The rest now moves as a whole.
+        d.drag(image.center() + image.size() / 4.0, image.center());
+        let m = d.editor.crop;
+        assert_eq!((m.w, m.h), (c.w, c.h));
+        assert!(m.x.abs_diff(195) <= 1 && m.y.abs_diff(328) <= 1, "{m:?}");
+        d.click(d.save_button());
+        assert_eq!(d.saved("a_cropped.png"), [c.w, c.h]);
+        // The result becomes the current image; the original is untouched.
+        assert_eq!(d.editor.loaded.as_ref().unwrap().size, [c.w, c.h]);
+        assert_eq!(d.saved("a.png"), [780, 1312]);
+        assert!(!d.closed());
+    }
+
+    #[test]
+    fn every_corner_opens_the_exact_values() {
+        for tool in [Tool::Crop, Tool::Resize, Tool::Convert] {
+            let mut d = Driver::new("corner", tool);
+            let image = d.image();
+            for corner in CORNERS {
+                d.click(handle_pos(image, corner));
+                assert!(d.editor.popup.is_some(), "{tool:?} {corner:?}");
+                let r = d.ctx.memory(|m| m.area_rect("values")).unwrap();
+                assert!(Rect::from_min_size(Pos2::ZERO, WINDOW).contains_rect(r), "{r:?}");
+                // Clicking elsewhere closes it.
+                d.click(pos2(image.center().x, if corner.1 < 0 { image.max.y - 150.0 } else { image.min.y + 150.0 }));
+                assert!(d.editor.popup.is_none(), "{tool:?} {corner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn typing_an_exact_crop_width() {
+        let mut d = Driver::new("typing", Tool::Crop);
+        d.click(d.image().min);
+        // Find the width field: the only place that takes the keyboard on row 2.
+        let r = d.ctx.memory(|m| m.area_rect("values")).unwrap();
+        d.click(r.min + vec2(78.0, 42.0));
+        assert!(d.ctx.wants_keyboard_input(), "width field not under the pointer");
+        d.send(vec![Event::Text("300".into())]);
+        d.key(Key::Enter);
+        d.settle();
+        assert_eq!(d.editor.crop, PixelRect { x: 0, y: 0, w: 300, h: 1312 });
+        assert!(!d.dir.join("a_cropped.png").exists(), "Enter in a field must not save");
+        d.key(Key::Enter);
+        assert_eq!(d.saved("a_cropped.png"), [300, 1312]);
+    }
+
+    #[test]
+    fn resize_by_dragging_a_corner() {
+        let mut d = Driver::new("resize", Tool::Resize);
+        let image = d.image();
+        d.drag(image.max, image.max - image.size() / 4.0);
+        let [w, h] = d.editor.size;
+        assert!(w.abs_diff(390) <= 2 && h.abs_diff(656) <= 2, "{w}x{h}");
+        d.click(d.save_button());
+        assert_eq!(d.saved("a_resized.png"), [w, h]);
+    }
+
+    #[test]
+    fn convert_writes_another_format() {
+        let mut d = Driver::new("convert", Tool::Convert);
+        d.click(d.save_button());
+        assert_eq!(d.saved("a_converted.jpg"), [780, 1312]);
+    }
+
+    #[test]
+    fn right_click_opens_the_ring_to_switch_tools() {
+        let mut d = Driver::new("ring", Tool::Crop);
+        d.click_with(d.image().center(), PointerButton::Secondary);
+        assert!(d.editor.menu.is_some());
+        // Resize is the lower right slice.
+        d.click(d.image().center() + Vec2::angled(0.5) * 95.0);
+        assert!(d.editor.menu.is_none());
+        assert_eq!(d.editor.tool, Tool::Resize);
+    }
+
+    #[test]
+    fn window_buttons_and_escape() {
+        let mut d = Driver::new("window", Tool::Crop);
+        d.click(pos2(WINDOW.x - 110.0, 16.0));
+        assert!(d.commands.contains(&ViewportCommand::Minimized(true)));
+        d.click(pos2(WINDOW.x - 66.0, 16.0));
+        assert!(d.commands.contains(&ViewportCommand::Maximized(true)));
+        assert!(!d.closed());
+        d.click(pos2(WINDOW.x - 22.0, 16.0));
+        assert!(d.closed());
+        d.commands.clear();
+        d.key(Key::Escape);
+        assert!(d.closed());
+    }
+}

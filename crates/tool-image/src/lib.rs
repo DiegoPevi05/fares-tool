@@ -79,6 +79,28 @@ impl FromStr for ImageFormat {
     }
 }
 
+/// Pixels for a UI preview, see [`ImageConverter::load_preview`].
+pub struct Preview {
+    pub width: u32,
+    pub height: u32,
+    pub preview_size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+/// `<name>_<suffix>.<ext>` next to `input`, numbered if that file already
+/// exists, so saving never replaces an earlier result.
+pub fn unused_output(input: &Path, suffix: &str, format: ImageFormat) -> PathBuf {
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    let ext = format.extension();
+    let mut path = input.with_file_name(format!("{stem}_{suffix}.{ext}"));
+    let mut n = 2;
+    while path.exists() {
+        path = input.with_file_name(format!("{stem}_{suffix}_{n}.{ext}"));
+        n += 1;
+    }
+    path
+}
+
 /// The "class": holds settings and knows how to convert images.
 #[derive(Debug, Default)]
 pub struct ImageConverter;
@@ -95,12 +117,23 @@ impl ImageConverter {
             .is_some_and(|ext| ext.parse::<ImageFormat>().is_ok())
     }
 
-    /// Read image dimensions `(width, height)` and RGBA8 pixel buffer for UI preview.
-    pub fn load_rgba(input: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    /// Load an image for display, scaled down so no side exceeds `max_side`
+    /// (graphics cards limit texture size). `width`/`height` are the real size.
+    pub fn load_preview(input: &Path, max_side: u32) -> Result<Preview> {
         let img = load(input)?;
+        let (width, height) = (img.width(), img.height());
+        let img = if width.max(height) > max_side {
+            img.thumbnail(max_side, max_side)
+        } else {
+            img
+        };
         let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        Ok((w, h, rgba.into_raw()))
+        Ok(Preview {
+            width,
+            height,
+            preview_size: [rgba.width() as usize, rgba.height() as usize],
+            rgba: rgba.into_raw(),
+        })
     }
 
     /// Convert `input` to `format`. If `output` is None, the input path with
@@ -266,5 +299,16 @@ mod tests {
     fn default_output_name() {
         let p = output_or_suffixed(Path::new("a/b.png"), None, "resized");
         assert_eq!(p, PathBuf::from("a/b_resized.png"));
+    }
+
+    #[test]
+    fn output_never_replaces_a_file() {
+        let dir = std::env::temp_dir().join(format!("fares-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("a.jpg");
+        assert_eq!(unused_output(&input, "cropped", ImageFormat::Png), dir.join("a_cropped.png"));
+        std::fs::write(dir.join("a_cropped.png"), b"").unwrap();
+        assert_eq!(unused_output(&input, "cropped", ImageFormat::Png), dir.join("a_cropped_2.png"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
