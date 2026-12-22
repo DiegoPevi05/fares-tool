@@ -1,0 +1,13 @@
+[package]
+name = "fares-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fares"
+path = "src/main.rs"
+
+[dependencies]
+fares-core = { workspace = true }
+tool-image = { workspace = true }
+clap = { workspace = true }

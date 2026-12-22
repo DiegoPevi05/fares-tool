@@ -1,0 +1,13 @@
+[package]
+name = "fares-gui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fares-gui"
+path = "src/main.rs"
+
+[dependencies]
+fares-core = { workspace = true }
+tool-image = { workspace = true }
+eframe = { workspace = true }

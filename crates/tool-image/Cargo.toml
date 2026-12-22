@@ -1,0 +1,8 @@
+[package]
+name = "tool-image"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fares-core = { workspace = true }
+image = { workspace = true }
