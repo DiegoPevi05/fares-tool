@@ -11,22 +11,30 @@ use windows::core::{w, Interface, VARIANT};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    CAPTUREBLT, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IServiceProvider,
     CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
     MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN,
     VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    IFolderView2, IShellBrowser, IShellWindows, SID_STopLevelBrowser, ShellWindows,
+    FOLDERID_Screenshots, IFolderView2, IShellBrowser, IShellWindows, SHGetKnownFolderPath,
+    SID_STopLevelBrowser, ShellWindows, KF_FLAG_CREATE,
     SIGDN_FILESYSPATH, SWC_DESKTOP, SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -61,9 +69,12 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// Start listening. The menu opens once right away. With `resident` false
+    /// Start listening. With `show` the menu opens once right away. With `resident` false
     /// no global shortcut is installed (one-off menu for a given file).
-    pub fn start(ctx: egui::Context, hwnd: isize, size: f32, resident: bool) -> Self {
+    pub fn start(ctx: egui::Context, hwnd: isize, size: f32, resident: bool, show: bool) -> Self {
+        if !show {
+            move_away(hwnd);
+        }
         // Never take focus, so the program being used keeps it.
         unsafe {
             let h = HWND(hwnd as *mut _);
@@ -78,7 +89,7 @@ impl Overlay {
         let id = thread_id.clone();
         std::thread::spawn(move || {
             id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
-            listener.run(resident);
+            listener.run(resident, show);
         });
         Self { hwnd, open, thread_id, events }
     }
@@ -87,9 +98,7 @@ impl Overlay {
     /// 100% CPU: it busy-waits for repaints Windows never sends to hidden windows.
     pub fn hide(&self) {
         unsafe {
-            let hwnd = HWND(self.hwnd as *mut _);
-            let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
-            let _ = SetWindowPos(hwnd, None, OFFSCREEN, OFFSCREEN, 0, 0, flags);
+            move_away(self.hwnd);
             self.open.store(false, Ordering::SeqCst);
             let id = self.thread_id.load(Ordering::SeqCst);
             let _ = PostThreadMessageW(id, MSG_HIDDEN, WPARAM(0), LPARAM(0));
@@ -135,7 +144,7 @@ impl Listener {
         self.ctx.request_repaint();
     }
 
-    fn run(self, resident: bool) {
+    fn run(self, resident: bool, show: bool) {
         let mut active: Option<Shortcut> = None;
         let mut hook: Option<HHOOK> = None;
         unsafe {
@@ -144,7 +153,9 @@ impl Listener {
                 // Picks up changes saved by the settings window.
                 SetTimer(None, 0, 1000, None);
             }
-            self.show();
+            if show {
+                self.show();
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -299,6 +310,123 @@ pub fn claim_single_instance() -> bool {
         let handle = CreateMutexW(None, false, w!("Local\\FaresLauncher"));
         handle.is_ok() && GetLastError() != ERROR_ALREADY_EXISTS
     }
+}
+
+/// Park a window where nobody sees it.
+pub fn move_away(hwnd: isize) {
+    unsafe {
+        let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
+        let _ = SetWindowPos(HWND(hwnd as *mut _), None, OFFSCREEN, OFFSCREEN, 0, 0, flags);
+    }
+}
+
+/// Make the window cover `area` (x, y, width, height) exactly.
+pub fn cover(hwnd: isize, area: [i32; 4]) {
+    unsafe {
+        let hwnd = HWND(hwnd as *mut _);
+        let mut r = Default::default();
+        let [x, y, w, h] = area;
+        if GetWindowRect(hwnd, &mut r).is_ok() && [r.left, r.top, r.right, r.bottom] != [x, y, x + w, y + h] {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// A picture of all monitors.
+pub struct Capture {
+    /// x, y, width and height in screen pixels. x and y can be negative.
+    pub area: [i32; 4],
+    rgba: Vec<u8>,
+}
+
+impl Capture {
+    pub fn size(&self) -> [usize; 2] {
+        [self.area[2] as usize, self.area[3] as usize]
+    }
+
+    /// Pixels of x, y, width, height, which must be inside the picture.
+    pub fn cut(&self, [x, y, w, h]: [usize; 4]) -> Vec<u8> {
+        let row = self.size()[0];
+        (y..y + h).flat_map(|y| &self.rgba[(y * row + x) * 4..][..w * 4]).copied().collect()
+    }
+}
+
+pub fn capture_screens() -> Option<Capture> {
+    unsafe {
+        // Real pixels on every monitor, whatever its scale.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Let the menu that started us disappear from the screen.
+        let _ = DwmFlush();
+        let _ = DwmFlush();
+        let area = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN]
+            .map(|m| GetSystemMetrics(m));
+        let [x, y, w, h] = area;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let before = SelectObject(memory, bitmap);
+        let copied = BitBlt(memory, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT).is_ok();
+        SelectObject(memory, before);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top row first
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut rgba = vec![0u8; w as usize * h as usize * 4];
+        let to = Some(rgba.as_mut_ptr().cast());
+        let rows = GetDIBits(memory, bitmap, 0, h as u32, to, &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        if !copied || rows != h {
+            return None;
+        }
+        for p in rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        Some(Capture { area, rgba })
+    }
+}
+
+/// Left, top, right, bottom of the monitor the mouse is on.
+pub fn monitor_at_cursor() -> Option<[i32; 4]> {
+    unsafe {
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor).ok()?;
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let r = GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)?;
+        Some([r.left, r.top, r.right, r.bottom])
+    }
+}
+
+/// The user's Pictures\\Screenshots folder, where Windows puts its own.
+pub fn screenshots_dir() -> Option<PathBuf> {
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_CREATE, None).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const _));
+        text.map(PathBuf::from)
+    }
+}
+
+/// Local time for file names.
+pub fn timestamp() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!(
+        "{}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
 }
 
 /// Let a process we start bring its window to the front.

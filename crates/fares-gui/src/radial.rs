@@ -51,12 +51,15 @@ const CLOSING: f64 = 0.12;
 pub enum Ring {
     Main,
     Image,
+    /// What can be done with an image that is already open.
+    Edit,
     App,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Tool(Tool),
+    Screenshot,
     Shortcut,
     Quit,
 }
@@ -78,6 +81,8 @@ enum Icon {
     Crop,
     Resize,
     Convert,
+    Draw,
+    Screenshot,
     Keyboard,
     Power,
 }
@@ -110,9 +115,13 @@ fn items(ring: Ring) -> &'static [Item] {
                     item(Icon::Crop, "Crop", Kind::Run(Action::Tool(Tool::Crop))),
                     item(Icon::Resize, "Resize", Kind::Run(Action::Tool(Tool::Resize))),
                     item(Icon::Convert, "Convert", Kind::Run(Action::Tool(Tool::Convert))),
+                    item(Icon::Draw, "Draw", Kind::Run(Action::Tool(Tool::Draw))),
+                    item(Icon::Screenshot, "Screenshot", Kind::Run(Action::Screenshot)),
                 ]
             }
         }
+        // The same without Screenshot, which comes last.
+        Ring::Edit => items(Ring::Image).split_last().map_or(&[], |(_, rest)| rest),
         Ring::App => {
             const {
                 &[
@@ -126,7 +135,7 @@ fn items(ring: Ring) -> &'static [Item] {
 
 fn parent(ring: Ring) -> Option<Ring> {
     match ring {
-        Ring::Main => None,
+        Ring::Main | Ring::Edit => None,
         Ring::Image | Ring::App => Some(Ring::Main),
     }
 }
@@ -613,6 +622,24 @@ fn draw_icon(p: &Painter, c: Pos2, icon: Icon, ink: Color32) {
             arc_arrow(p, c, 10.0, -2.6, -0.2, ink);
             arc_arrow(p, c, 10.0, 0.55, 2.95, ink);
         }
+        Icon::Draw => {
+            // A pencil: body, then its sharpened end.
+            let at = |along: f32, across: f32| c + vec2(along + across, across - along) * std::f32::consts::FRAC_1_SQRT_2;
+            p.add(PathShape::closed_line(
+                vec![at(14.0, -4.0), at(14.0, 4.0), at(-8.0, 4.0), at(-15.0, 0.0), at(-8.0, -4.0)],
+                st,
+            ));
+            p.line_segment([at(9.0, -4.0), at(9.0, 4.0)], st);
+        }
+        Icon::Screenshot => {
+            let r = Rect::from_center_size(c + vec2(0.0, 1.5), vec2(27.0, 19.0));
+            rr(p, r);
+            p.add(Shape::line(
+                vec![r.min + vec2(8.0, 0.0), r.min + vec2(10.5, -4.0), r.min + vec2(16.5, -4.0), r.min + vec2(19.0, 0.0)],
+                st,
+            ));
+            p.circle_stroke(r.center(), 5.0, st);
+        }
         Icon::Keyboard => {
             let r = Rect::from_center_size(c, vec2(28.0, 18.0));
             rr(p, r);
@@ -687,7 +714,7 @@ fn ease_out(t: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [Ring; 3] = [Ring::Main, Ring::Image, Ring::App];
+    const ALL: [Ring; 4] = [Ring::Main, Ring::Image, Ring::Edit, Ring::App];
 
     /// Menu whose opening animation is over, pointer resting on the hub.
     fn ready() -> RadialMenu {
@@ -774,7 +801,8 @@ mod tests {
 
     #[test]
     fn hub_closes_a_menu_that_started_deeper() {
-        let mut m = RadialMenu::new(Ring::Image, 0.0);
+        let mut m = RadialMenu::new(Ring::Edit, 0.0);
+        assert!(items(Ring::Edit).iter().all(|it| it.kind != Kind::Run(Action::Screenshot)));
         assert_eq!(m.step(1.0, Some(Vec2::ZERO), true), Outcome::Dismissed);
     }
 

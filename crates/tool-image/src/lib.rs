@@ -6,6 +6,9 @@ use std::str::FromStr;
 
 use fares_core::{Result, Tool, ToolError};
 
+mod mark;
+pub use mark::{Mark, MarkShape, Point};
+
 /// Supported output formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -189,6 +192,24 @@ impl ImageConverter {
         let out_path = output_or_suffixed(input, output, "resized");
         let fmt = format_from_path(&out_path)?;
         save(resized, input, &out_path, fmt)
+    }
+
+    /// Paint `marks` on the image, the last one on top. The output format
+    /// follows the output file extension.
+    pub fn annotate(&self, input: &Path, marks: &[Mark], output: &Path) -> Result<PathBuf> {
+        let mut img = load(input)?.to_rgba8();
+        for mark in marks {
+            mark.draw(&mut img);
+        }
+        save(img.into(), input, output, format_from_path(output)?)
+    }
+
+    /// Write raw RGBA pixels, such as a screenshot.
+    pub fn write_png(path: &Path, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
+        let img = image::RgbaImage::from_raw(width, height, rgba)
+            .ok_or_else(|| ToolError::InvalidInput("wrong number of pixels".into()))?;
+        img.save_with_format(path, image::ImageFormat::Png)
+            .map_err(|e| ToolError::Other(format!("cannot write {}: {e}", path.display())))
     }
 
     /// Crop the rectangle starting at (`x`, `y`) with size `width` x `height`.

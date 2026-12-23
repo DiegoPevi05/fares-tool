@@ -15,11 +15,14 @@ use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
 const WINDOW_SIZE: f32 = DISC * 2.0 + 56.0;
 
 /// Run the menu. With `file`, show the image tools once for that file and exit;
-/// otherwise stay resident and wait for the shortcut.
-pub fn run(file: Option<PathBuf>) -> eframe::Result<()> {
+/// otherwise stay resident and wait for the shortcut, opening the menu now if
+/// `open` is true.
+pub fn run(file: Option<PathBuf>, open: bool) -> eframe::Result<()> {
     if file.is_none() && !platform::claim_single_instance() {
         // Already running: show how to open it instead of doing nothing.
-        spawn(&["--settings".as_ref()]);
+        if open {
+            spawn(&["--settings".as_ref()]);
+        }
         return Ok(());
     }
     let options = eframe::NativeOptions {
@@ -37,7 +40,7 @@ pub fn run(file: Option<PathBuf>) -> eframe::Result<()> {
     eframe::run_native(
         "Fares Menu",
         options,
-        Box::new(move |cc| Ok(Box::new(Launcher::new(cc, file)?))),
+        Box::new(move |cc| Ok(Box::new(Launcher::new(cc, file, open)?))),
     )
 }
 
@@ -47,19 +50,21 @@ struct Launcher {
     selection: Option<PathBuf>,
     /// Set when started for one file (Explorer's right-click menu).
     one_shot: Option<PathBuf>,
+    /// Take a screenshot as soon as the menu is gone from the screen.
+    screenshot: bool,
 }
 
 impl Launcher {
-    fn new(cc: &eframe::CreationContext<'_>, one_shot: Option<PathBuf>) -> Result<Self, String> {
+    fn new(cc: &eframe::CreationContext<'_>, one_shot: Option<PathBuf>, open: bool) -> Result<Self, String> {
         let hwnd = match cc.window_handle().map_err(|e| e.to_string())?.as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             other => return Err(format!("unexpected window handle {other:?}")),
         };
-        let overlay = Overlay::start(cc.egui_ctx.clone(), hwnd, WINDOW_SIZE, one_shot.is_none());
-        Ok(Self { overlay, menu: None, selection: None, one_shot })
+        let overlay = Overlay::start(cc.egui_ctx.clone(), hwnd, WINDOW_SIZE, one_shot.is_none(), open);
+        Ok(Self { overlay, menu: None, selection: None, one_shot, screenshot: false })
     }
 
-    fn run_action(&self, ctx: &egui::Context, action: Action) {
+    fn run_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Tool(tool) => {
                 let mut args = vec!["--tool".as_ref(), tool.id().as_ref()];
@@ -68,6 +73,7 @@ impl Launcher {
                 }
                 spawn(&args);
             }
+            Action::Screenshot => self.screenshot = true,
             Action::Shortcut => spawn(&["--settings".as_ref()]),
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
@@ -90,7 +96,7 @@ impl eframe::App for Launcher {
                 Event::Opened => {
                     self.overlay.reset_clicks();
                     self.selection = None;
-                    let root = if self.one_shot.is_some() { Ring::Image } else { Ring::Main };
+                    let root = if self.one_shot.is_some() { Ring::Edit } else { Ring::Main };
                     self.menu = Some(RadialMenu::new(root, now));
                 }
                 Event::CloseRequested => {
@@ -114,6 +120,9 @@ impl eframe::App for Launcher {
             // flashes the next time the window is shown.
             self.menu = None;
             self.overlay.hide();
+            if std::mem::take(&mut self.screenshot) {
+                spawn(&["--screenshot".as_ref()]);
+            }
             if self.one_shot.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -141,7 +150,7 @@ impl eframe::App for Launcher {
 }
 
 /// Start another copy of this program.
-fn spawn(args: &[&std::ffi::OsStr]) {
+pub fn spawn(args: &[&std::ffi::OsStr]) {
     let child = std::env::current_exe().and_then(|exe| Command::new(exe).args(args).spawn());
     match child {
         Ok(child) => platform::allow_foreground(child.id()),

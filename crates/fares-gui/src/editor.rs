@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 use tool_image::{unused_output, ImageConverter, ImageFormat};
 
+use crate::draw::{self, Marks};
 use crate::geometry::{drag_crop, drag_resize, fit_ratio, match_ratio, Grab, PixelRect};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
 use crate::theme::{self, circle_shadow, shadow, ERROR, INK, LINE, SURFACE};
@@ -36,7 +37,8 @@ const RATIOS: [(&str, Option<(u32, u32)>); 7] = [
     ("3:2", Some((3, 2))),
 ];
 
-pub fn run(file: Option<PathBuf>, tool: Option<Tool>) -> eframe::Result<()> {
+/// With `temp`, `file` is a screenshot that is deleted when the editor closes.
+pub fn run(file: Option<PathBuf>, tool: Option<Tool>, temp: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Fares")
@@ -49,7 +51,12 @@ pub fn run(file: Option<PathBuf>, tool: Option<Tool>) -> eframe::Result<()> {
     eframe::run_native(
         "Fares",
         options,
-        Box::new(move |cc| Ok(Box::new(Editor::new(&cc.egui_ctx, file, tool)))),
+        Box::new(move |cc| {
+            let temp = file.clone().filter(|_| temp);
+            let mut editor = Editor::new(&cc.egui_ctx, file, tool);
+            editor.temp = temp;
+            Ok(Box::new(editor))
+        }),
     )
 }
 
@@ -93,6 +100,17 @@ struct Editor {
     window_fitted: bool,
     /// Enter was pressed: open the "Save as" window after this frame.
     ask_where: bool,
+    marks: Marks,
+    /// Unsaved screenshot, deleted at the end.
+    temp: Option<PathBuf>,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if let Some(file) = &self.temp {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 impl Editor {
@@ -115,13 +133,19 @@ impl Editor {
             toast: None,
             window_fitted: false,
             ask_where: false,
+            marks: Marks::new(),
+            temp: None,
         };
         if let Some(path) = file {
             if app.load(ctx, path) {
                 if tool.is_none() {
-                    app.menu = Some(RadialMenu::new(Ring::Image, 0.0));
+                    app.menu = Some(RadialMenu::new(Ring::Edit, 0.0));
                 }
-                app.say(ctx, true, "Click a corner for exact values  ·  Right-click for tools  ·  Enter to save as");
+                let first = match app.tool {
+                    Tool::Draw => "Drag to draw",
+                    _ => "Click a corner for exact values",
+                };
+                app.say(ctx, true, format!("{first}  ·  Right-click for tools  ·  Enter to save as"));
             }
         }
         app
@@ -148,6 +172,7 @@ impl Editor {
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 ctx.send_viewport_cmd(ViewportCommand::Title(name));
                 self.loaded = Some(Loaded { path, size: [p.width, p.height], source_format, texture });
+                self.marks.reset([p.width, p.height]);
                 self.start(self.tool);
                 true
             }
@@ -158,7 +183,7 @@ impl Editor {
         }
     }
 
-    /// Switch to `tool` with fresh settings for the current image.
+    /// Switch to `tool` with fresh settings for the current image. Drawings stay.
     fn start(&mut self, tool: Tool) {
         let Some(l) = &self.loaded else { return };
         self.tool = tool;
@@ -168,6 +193,7 @@ impl Editor {
         self.keep_ratio = true;
         self.drag = None;
         self.popup = None;
+        self.marks.deselect();
         self.format = match (tool, l.source_format) {
             (Tool::Convert, ImageFormat::Png) => ImageFormat::Jpeg,
             (Tool::Convert, _) => ImageFormat::Png,
@@ -175,14 +201,21 @@ impl Editor {
         };
     }
 
-    /// A free name next to the current image.
+    /// A free name next to the current image, or in the Screenshots folder.
     fn suggested_output(&self) -> Option<PathBuf> {
         let l = self.loaded.as_ref()?;
         let suffix = match self.tool {
             Tool::Crop => "cropped",
             Tool::Resize => "resized",
             Tool::Convert => "converted",
+            Tool::Draw => "marked",
         };
+        #[cfg(windows)]
+        if self.temp.as_ref() == Some(&l.path) {
+            let dir = crate::platform::screenshots_dir()?;
+            let path = dir.join(l.path.file_name()?).with_extension(self.format.extension());
+            return Some(if path.exists() { unused_output(&path, suffix, self.format) } else { path });
+        }
         Some(unused_output(&l.path, suffix, self.format))
     }
 
@@ -224,14 +257,25 @@ impl Editor {
     /// Returns the file written; errors are shown to the user.
     fn save(&mut self, ctx: &egui::Context, out: PathBuf) -> Option<PathBuf> {
         let l = self.loaded.as_ref()?;
-        let (converter, c) = (ImageConverter::new(), self.crop);
-        let result = match self.tool {
-            Tool::Crop => converter.crop(&l.path, c.x, c.y, c.w, c.h, Some(&out)),
+        let (converter, c, marks) = (ImageConverter::new(), self.crop, self.marks.list());
+        let apply = |input: &Path| match self.tool {
+            Tool::Crop => converter.crop(input, c.x, c.y, c.w, c.h, Some(&out)),
             Tool::Resize => {
                 let [w, h] = self.size;
-                converter.resize(&l.path, Some(w), Some(h), true, Some(&out))
+                converter.resize(input, Some(w), Some(h), true, Some(&out))
             }
-            Tool::Convert => converter.convert(&l.path, self.format, Some(&out)),
+            Tool::Convert => converter.convert(input, self.format, Some(&out)),
+            Tool::Draw => converter.annotate(input, marks, &out),
+        };
+        let result = if self.tool == Tool::Draw || marks.is_empty() {
+            apply(&l.path)
+        } else {
+            // Drawn before switching to another tool: paint first.
+            let name = format!("fares-marked-{}.png", std::process::id());
+            let painted = std::env::temp_dir().join(name);
+            let result = converter.annotate(&l.path, marks, &painted).and_then(|p| apply(&p));
+            let _ = std::fs::remove_file(&painted);
+            result
         };
         match result {
             Ok(path) => Some(path),
@@ -249,7 +293,8 @@ impl Editor {
             return;
         };
         self.window_fitted = true;
-        let chrome = vec2(2.0 * MARGIN, 2.0 * MARGIN + BAR);
+        let panel = if self.tool == Tool::Draw { draw::PANEL } else { 0.0 };
+        let chrome = vec2(2.0 * MARGIN, 2.0 * MARGIN + BAR + panel);
         let room = monitor * 0.85 - chrome;
         let image = vec2(l.size[0] as f32, l.size[1] as f32) / ctx.pixels_per_point();
         let scale = (room.x / image.x).min(room.y / image.y).min(1.0);
@@ -342,7 +387,10 @@ impl Editor {
         };
         let original = vec2(l.size[0] as f32, l.size[1] as f32);
         let texture = l.texture.id();
-        let area = canvas.shrink(MARGIN);
+        let mut area = canvas.shrink(MARGIN);
+        if self.tool == Tool::Draw {
+            area.max.y -= draw::PANEL;
+        }
         // Small images are enlarged a little so their handles stay usable.
         let limit = (240.0 / original.max_elem()).max(1.0 / ui.ctx().pixels_per_point());
         let fit = |s: Vec2| (area.width() / s.x).min(area.height() / s.y).min(limit);
@@ -367,6 +415,8 @@ impl Editor {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         painter.add(shadow(16.0, 0.35).as_shape(image, 0.0));
         painter.image(texture, image, uv, Color32::WHITE);
+        let image_painter = painter.with_clip_rect(image.intersect(canvas));
+        self.marks.paint(&image_painter, image, image.size() / original);
         if self.menu.is_some() {
             return;
         }
@@ -392,7 +442,12 @@ impl Editor {
         if resp.secondary_clicked() {
             self.popup = None;
             self.menu_pos = resp.interact_pointer_pos();
-            self.menu = Some(RadialMenu::new(Ring::Image, ui.input(|i| i.time)));
+            self.menu = Some(RadialMenu::new(Ring::Edit, ui.input(|i| i.time)));
+            return;
+        }
+        if self.tool == Tool::Draw {
+            self.marks.interact(ui, &resp, image, scale);
+            self.marks.paint_selection(&painter, image, scale);
             return;
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -414,7 +469,7 @@ impl Editor {
                         self.size = drag_resize(d.size, (sx, sy), delta, self.keep_ratio, MAX_PIXELS);
                     }
                 }
-                Tool::Convert => {}
+                Tool::Convert | Tool::Draw => {}
             }
         }
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
@@ -471,6 +526,7 @@ impl Editor {
             Tool::Crop => self.ratio.is_none(),
             Tool::Resize => true,
             Tool::Convert => false,
+            Tool::Draw => return vec![],
         };
         CORNERS.into_iter().chain(EDGES.into_iter().filter(|_| edges)).collect()
     }
@@ -488,7 +544,7 @@ impl Editor {
                     match self.tool {
                         Tool::Crop => self.crop_fields(ui, iw, ih),
                         Tool::Resize => self.resize_fields(ui, iw, ih),
-                        Tool::Convert => {}
+                        Tool::Convert | Tool::Draw => {}
                     }
                     ui.horizontal_wrapped(|ui| {
                         for f in ImageFormat::ALL {
@@ -573,9 +629,10 @@ impl Editor {
             Tool::Crop => format!("Crop  {} × {}  {format}", self.crop.w, self.crop.h),
             Tool::Resize => format!("Resize  {} × {}  {format}", self.size[0], self.size[1]),
             Tool::Convert => format!("Convert to {format}"),
+            Tool::Draw => format!("Save  {format}"),
         };
         // Out of the way while dragging.
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.marks.dragging() {
             return false;
         }
         Area::new(Id::new("save"))
@@ -583,6 +640,10 @@ impl Editor {
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -MARGIN - 14.0))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
+                    if self.tool == Tool::Draw {
+                        self.marks.panel(ui);
+                        ui.add_space(8.0);
+                    }
                     if self.tool == Tool::Convert && self.popup.is_none() {
                         theme::panel().show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -596,16 +657,14 @@ impl Editor {
                     let text = RichText::new(text).size(15.0).strong().color(INK);
                     ui.spacing_mut().button_padding.x = 18.0;
                     let button = egui::Button::new(text).fill(SURFACE).rounding(18.0);
-                    egui::Frame::none()
-                        .rounding(18.0)
-                        .shadow(shadow(18.0, 0.45))
-                        .show(ui, |ui| {
-                            let button = button
-                                .min_size(vec2(150.0, 36.0))
-                                .wrap_mode(egui::TextWrapMode::Extend);
-                            ui.add(button).clicked()
-                        })
-                        .inner
+                    let button = button
+                        .min_size(vec2(150.0, 36.0))
+                        .wrap_mode(egui::TextWrapMode::Extend);
+                    // The shadow goes below the button, whose size is known only after it.
+                    let below = ui.painter().add(egui::Shape::Noop);
+                    let resp = ui.add(button);
+                    ui.painter().set(below, shadow(18.0, 0.45).as_shape(resp.rect, 18.0));
+                    resp.clicked()
                 })
                 .inner
             })
@@ -616,7 +675,7 @@ impl Editor {
         let Some((ok, text, since)) = &self.toast else { return };
         let left = TOAST_SECONDS - (ctx.input(|i| i.time) - since);
         // Never cover what the user is working on.
-        if left <= 0.0 || self.popup.is_some() || self.drag.is_some() {
+        if left <= 0.0 || self.popup.is_some() || self.drag.is_some() || self.marks.dragging() {
             self.toast = None;
             return;
         }
@@ -763,6 +822,7 @@ fn window_edge(ctx: &egui::Context, window: Rect) -> Option<ResizeDirection> {
 mod tests {
     use super::*;
     use eframe::egui::{Event, Modifiers, PointerButton, RawInput, ViewportId};
+    use tool_image::MarkShape;
 
     const WINDOW: Vec2 = vec2(543.0, 918.0);
 
@@ -836,21 +896,51 @@ mod tests {
         }
 
         fn key(&mut self, key: Key) {
+            self.key_with(key, Modifiers::NONE);
+        }
+
+        /// Ctrl + `key`
+        fn shortcut(&mut self, key: Key) {
+            self.key_with(key, Modifiers { ctrl: true, command: true, ..Modifiers::NONE });
+        }
+
+        fn key_with(&mut self, key: Key, modifiers: Modifiers) {
             let event = |pressed| Event::Key {
                 key,
                 physical_key: None,
                 pressed,
                 repeat: false,
-                modifiers: Modifiers::NONE,
+                modifiers,
             };
             self.send(vec![event(true), event(false)]);
         }
 
         /// The whole image as drawn in the window.
         fn image(&self) -> Rect {
-            let area = Rect::from_min_max(pos2(0.0, BAR), WINDOW.to_pos2()).shrink(MARGIN);
+            let mut area = Rect::from_min_max(pos2(0.0, BAR), WINDOW.to_pos2()).shrink(MARGIN);
+            if self.editor.tool == Tool::Draw {
+                area.max.y -= draw::PANEL;
+            }
             let scale = (area.width() / 780.0).min(area.height() / 1312.0);
             Rect::from_center_size(area.center(), vec2(780.0, 1312.0) * scale)
+        }
+
+        /// Where an image pixel is in the window.
+        fn at(&self, x: f32, y: f32) -> Pos2 {
+            let image = self.image();
+            image.min + vec2(x, y) * image.width() / 780.0
+        }
+
+        /// Middle of a button in the drawing panel: row 0 or 1, x from its left.
+        fn panel(&self, row: usize, x: f32) -> Pos2 {
+            let area = self.ctx.memory(|m| m.area_rect("save")).unwrap();
+            pos2(area.min.x + 8.0 + x, area.min.y + 8.0 + 14.0 + 32.0 * row as f32)
+        }
+
+        fn pixel(&self, name: &str, x: usize, y: usize) -> [u8; 3] {
+            let p = ImageConverter::load_preview(&self.dir.join(name), 4096).unwrap();
+            let i = (y * p.width as usize + x) * 4;
+            [p.rgba[i], p.rgba[i + 1], p.rgba[i + 2]]
         }
 
         fn save_button(&self) -> Pos2 {
@@ -1004,6 +1094,111 @@ mod tests {
         // Unknown extensions get the current format added.
         d.editor.save_as(&ctx, d.dir.join("photo.v2"));
         assert_eq!(d.saved("photo.v2.png"), [50, 50]);
+    }
+
+    const RED: [u8; 3] = [229, 38, 38];
+    const BLUE: [u8; 3] = [37, 99, 235];
+    /// x of panel buttons, for `Driver::panel`.
+    const CIRCLE: f32 = 49.0;
+    const ARROW: f32 = 83.0;
+    const FILLED: f32 = 160.0;
+    const BLUE_X: f32 = 11.0 + 4.0 * 26.0;
+
+    #[test]
+    fn drawing_and_restyling_shapes() {
+        let mut d = Driver::new("draw", Tool::Draw);
+        let inside = d.pixel("a.png", 300, 300);
+        d.drag(d.at(200.0, 200.0), d.at(400.0, 400.0));
+        let m = d.editor.marks.list()[0];
+        assert_eq!((m.shape, m.color, m.filled), (MarkShape::Rect, RED, false));
+        assert!((m.points[0][0] - 200.0).abs() < 2.0 && (m.points[1][1] - 400.0).abs() < 2.0, "{m:?}");
+        // The new shape is selected, so the panel changes it.
+        d.click(d.panel(1, BLUE_X));
+        assert_eq!(d.editor.marks.list()[0].color, BLUE);
+        d.click(d.panel(0, FILLED));
+        assert!(d.editor.marks.list()[0].filled);
+        d.click(d.panel(0, FILLED - 34.0));
+        assert!(!d.editor.marks.list()[0].filled);
+        // A filled circle and an arrow, in the color chosen last.
+        d.click(d.panel(0, CIRCLE));
+        d.click(d.panel(0, FILLED));
+        d.drag(d.at(450.0, 600.0), d.at(700.0, 800.0));
+        d.click(d.panel(0, ARROW));
+        d.drag(d.at(100.0, 1000.0), d.at(500.0, 1200.0));
+        let shapes: Vec<_> = d.editor.marks.list().iter().map(|m| m.shape).collect();
+        assert_eq!(shapes, [MarkShape::Rect, MarkShape::Ellipse, MarkShape::Arrow]);
+
+        d.click(d.save_button());
+        assert_eq!(d.saved("a_marked.png"), [780, 1312]);
+        assert_eq!(d.pixel("a_marked.png", 300, 300), inside, "border only");
+        assert_eq!(d.pixel("a_marked.png", 200, 300), BLUE, "border");
+        assert_eq!(d.pixel("a_marked.png", 575, 700), BLUE, "filled circle");
+        assert_eq!(d.pixel("a_marked.png", 300, 1100), BLUE, "arrow");
+        assert_eq!(d.saved("a.png"), [780, 1312]);
+        assert!(d.editor.marks.list().is_empty(), "now part of the image");
+    }
+
+    #[test]
+    fn shapes_can_be_moved_resized_undone_and_deleted() {
+        let mut d = Driver::new("edit", Tool::Draw);
+        let points = |d: &Driver| d.editor.marks.list()[0].points.map(|p| p.map(|v| v.round()));
+        let near = |a: [[f32; 2]; 2], b: [[f32; 2]; 2]| {
+            a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 3.0)
+        };
+        d.drag(d.at(200.0, 200.0), d.at(400.0, 400.0));
+        // By a corner, then by its border.
+        d.drag(d.at(400.0, 400.0), d.at(500.0, 600.0));
+        assert!(near(points(&d), [[200.0, 200.0], [500.0, 600.0]]), "{:?}", points(&d));
+        d.drag(d.at(200.0, 400.0), d.at(250.0, 450.0));
+        assert!(near(points(&d), [[250.0, 250.0], [550.0, 650.0]]), "{:?}", points(&d));
+        // It cannot leave the image.
+        d.drag(d.at(250.0, 450.0), d.at(2000.0, 450.0));
+        assert!(near(points(&d), [[480.0, 250.0], [780.0, 650.0]]), "{:?}", points(&d));
+        d.shortcut(Key::Z);
+        assert!(near(points(&d), [[250.0, 250.0], [550.0, 650.0]]), "{:?}", points(&d));
+        // Clicking the border selects it again, clicking elsewhere does not.
+        d.click(d.at(50.0, 50.0));
+        d.key(Key::Delete);
+        assert_eq!(d.editor.marks.list().len(), 1);
+        d.click(d.at(250.0, 450.0));
+        d.key(Key::Delete);
+        assert!(d.editor.marks.list().is_empty());
+        d.shortcut(Key::Z);
+        assert_eq!(d.editor.marks.list().len(), 1);
+        // A plain click draws nothing.
+        d.click(d.at(700.0, 1200.0));
+        assert_eq!(d.editor.marks.list().len(), 1);
+    }
+
+    #[test]
+    fn drawings_survive_switching_to_crop() {
+        let mut d = Driver::new("drawcrop", Tool::Draw);
+        d.click(d.panel(0, FILLED));
+        d.drag(d.at(200.0, 200.0), d.at(400.0, 400.0));
+        d.editor.start(Tool::Crop);
+        d.editor.crop = PixelRect { x: 150, y: 150, w: 200, h: 200 };
+        d.settle();
+        d.click(d.save_button());
+        assert_eq!(d.saved("a_cropped.png"), [200, 200]);
+        assert_eq!(d.pixel("a_cropped.png", 150, 150), RED);
+        assert_ne!(d.pixel("a_cropped.png", 10, 10), RED);
+    }
+
+    #[test]
+    fn a_screenshot_file_is_removed_at_the_end() {
+        let mut d = Driver::new("temp", Tool::Draw);
+        let file = d.dir.join("a.png");
+        d.editor.temp = Some(file.clone());
+        let ctx = d.ctx.clone();
+        #[cfg(windows)]
+        {
+            let out = d.editor.suggested_output().unwrap();
+            assert_eq!(out.parent(), crate::platform::screenshots_dir().as_deref());
+        }
+        assert!(d.editor.save(&ctx, d.dir.join("kept.jpg")).is_some());
+        d.editor = Editor::new(&ctx, None, None);
+        assert!(!file.exists());
+        assert_eq!(d.saved("kept.jpg"), [780, 1312]);
     }
 
     #[test]

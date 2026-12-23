@@ -22,7 +22,8 @@ The menu opens once, then Fares waits in the background:
 
 - **Ctrl+Alt+F** opens the menu around the mouse, in any program. Press it again, press Esc, or click elsewhere to close it.
 - **Hover or click** a category (Image) to open its options. Hover or click the center to go back.
-- **Click** a tool to use it. Crop, Resize and Convert open the image selected in Explorer, or ask for a file.
+- **Click** a tool to use it. Crop, Resize, Convert and Draw open the image selected in Explorer, or ask for a file.
+- **Image > Screenshot** freezes the screen: drag an area, or click for the whole monitor. It opens in the editor, ready to draw on. Nothing is kept until you save it (by default in Pictures\Screenshots).
 - **Settings** is the center of the main menu.
 - **Settings > Shortcut** changes the shortcut to another key combination or a mouse button (middle or side buttons). It is saved in `%APPDATA%\fares\shortcut.txt`.
 - **Settings > Quit** stops Fares.
@@ -32,6 +33,8 @@ Other ways to start it:
 ```powershell
 fares-gui.exe photo.png               # image menu for one file
 fares-gui.exe --tool crop photo.png   # straight to the editor
+fares-gui.exe --screenshot            # choose an area of the screen
+fares-gui.exe --background            # wait for the shortcut, without opening the menu now
 fares-gui.exe --settings              # choose the shortcut
 ```
 
@@ -39,11 +42,14 @@ The editor shows only the image and is used with the mouse:
 
 - **Drag** corners or edges to crop or resize. When cropping, drag on the image to draw a new area.
 - **Click a corner** for exact X, Y, width, height, ratio and file format.
+- **Draw** adds rectangles, circles and arrows: choose color, width, and border only or filled. Click a shape to move, resize, recolor or delete it (Del). Shift draws squares and circles, Ctrl+Z undoes.
 - **Bottom button** saves a new file next to the original, which is never changed. The editor continues with the new file.
 - **Enter** asks where to save, with which name and format, then closes the editor.
 - **Right-click** to switch tools, **Esc** to close.
 
 On Linux only the editor is available.
+
+To start with Windows, the registry value `Fares` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` runs the program with `--background`. It can be turned off in Task Manager > Startup apps.
 
 To add menu options, edit `items` in `crates/fares-gui/src/radial.rs`.
 
