@@ -4,9 +4,12 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use eframe::egui::{Align2, Color32, FontId, Mesh, Painter, Pos2, Stroke, Ui, Vec2};
+use eframe::egui::{
+    epaint::PathShape, pos2, vec2, Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Rounding, Shape, Stroke, Ui,
+    Vec2,
+};
 
-use crate::theme::{circle_shadow, INK, MUTED, SURFACE};
+use crate::theme::{circle_shadow, SURFACE};
 use crate::Tool;
 
 /// Radius of the whole menu. The overlay window must be at least twice this.
@@ -14,7 +17,24 @@ pub const DISC: f32 = 150.0;
 const HUB: f32 = 30.0;
 /// Distance from the center to the icon and label of a slice.
 const LABEL: f32 = 95.0;
-const LINE: f32 = 2.5;
+/// Soft "glass" look: a pale base disc holding separate white tiles with rounded corners.
+const BASE: Color32 = Color32::from_rgb(238, 240, 245);
+const BASE_EDGE: Color32 = Color32::from_rgb(226, 229, 237);
+const TILE_EDGE: Color32 = Color32::from_rgb(224, 227, 235);
+const TEXT: Color32 = Color32::from_rgb(28, 34, 48);
+const SOFT_TEXT: Color32 = Color32::from_rgb(92, 101, 120);
+/// The dark round button in the middle, and its color under the mouse.
+const HUB_FILL: Color32 = Color32::from_rgb(31, 41, 55);
+const HUB_HOT: Color32 = Color32::from_rgb(51, 63, 82);
+const PILL: Color32 = Color32::from_rgb(234, 236, 242);
+const ACCENT: Color32 = Color32::from_rgb(88, 86, 238);
+const ACCENT_TEXT: Color32 = Color32::from_rgb(52, 92, 220);
+const ACCENT_FILL: Color32 = Color32::from_rgb(238, 240, 255);
+/// Gap between the tiles and between the tiles and the hub, and tile corner radius.
+const GAP: f32 = 7.0;
+const TILE_INNER: f32 = HUB + 13.0;
+const TILE_OUTER: f32 = DISC - 9.0;
+const CORNER: f32 = 12.0;
 
 /// Hovering this long opens a sub-ring (or goes back, over the hub).
 const HOVER_OPEN: f64 = 0.16;
@@ -49,13 +69,26 @@ pub enum Kind {
     Soon,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Icon {
+    Image,
+    Video,
+    Pdf,
+    Docs,
+    Crop,
+    Resize,
+    Convert,
+    Keyboard,
+    Power,
+}
+
 pub struct Item {
-    icon: &'static str,
+    icon: Icon,
     label: &'static str,
     kind: Kind,
 }
 
-const fn item(icon: &'static str, label: &'static str, kind: Kind) -> Item {
+const fn item(icon: Icon, label: &'static str, kind: Kind) -> Item {
     Item { icon, label, kind }
 }
 
@@ -64,27 +97,27 @@ fn items(ring: Ring) -> &'static [Item] {
         Ring::Main => {
             const {
                 &[
-                    item("🖼", "Image", Kind::Open(Ring::Image)),
-                    item("🎬", "Video", Kind::Soon),
-                    item("📕", "PDF", Kind::Soon),
-                    item("📄", "Docs", Kind::Soon),
+                    item(Icon::Image, "Image", Kind::Open(Ring::Image)),
+                    item(Icon::Video, "Video", Kind::Soon),
+                    item(Icon::Pdf, "PDF", Kind::Soon),
+                    item(Icon::Docs, "Docs", Kind::Soon),
                 ]
             }
         }
         Ring::Image => {
             const {
                 &[
-                    item("✂", "Crop", Kind::Run(Action::Tool(Tool::Crop))),
-                    item("📐", "Resize", Kind::Run(Action::Tool(Tool::Resize))),
-                    item("🔄", "Convert", Kind::Run(Action::Tool(Tool::Convert))),
+                    item(Icon::Crop, "Crop", Kind::Run(Action::Tool(Tool::Crop))),
+                    item(Icon::Resize, "Resize", Kind::Run(Action::Tool(Tool::Resize))),
+                    item(Icon::Convert, "Convert", Kind::Run(Action::Tool(Tool::Convert))),
                 ]
             }
         }
         Ring::App => {
             const {
                 &[
-                    item("⌨", "Shortcut", Kind::Run(Action::Shortcut)),
-                    item("🚪", "Quit", Kind::Run(Action::Quit)),
+                    item(Icon::Keyboard, "Shortcut", Kind::Run(Action::Shortcut)),
+                    item(Icon::Power, "Quit", Kind::Run(Action::Quit)),
                 ]
             }
         }
@@ -310,70 +343,335 @@ impl RadialMenu {
             }
         }
 
+        // Dark hub floating in the base's well, like a soft button.
         let hot = hovered == Some(Target::Hub);
-        let (fill, ink) = if hot { (INK, SURFACE) } else { (SURFACE, INK) };
-        p.circle(
-            c,
-            HUB,
-            fill.gamma_multiply(fade),
-            Stroke::new(LINE, INK.gamma_multiply(fade)),
-        );
-        let icon = match self.ring {
-            Ring::Main => "⚙",
-            ring if ring == self.root => "✖",
-            _ => "⬅",
-        };
-        p.text(c, Align2::CENTER_CENTER, icon, FontId::proportional(20.0), ink.gamma_multiply(fade));
+        let hub = HUB * (0.9 + 0.1 * fade);
+        circle_shadow(p, c, hub, 14.0, 0.35 * fade);
+        let fill = if hot { HUB_HOT } else { HUB_FILL };
+        p.circle_filled(c, hub, fill.gamma_multiply(fade));
+        if hot {
+            p.circle_stroke(c, hub + 2.0, Stroke::new(4.0_f32, ACCENT.gamma_multiply(0.18 * fade)));
+            p.circle_stroke(c, hub, Stroke::new(2.0_f32, ACCENT.gamma_multiply(fade)));
+        }
+        let ink = SURFACE.gamma_multiply(fade);
+        match self.ring {
+            Ring::Main => gear(p, c, 11.0, ink),
+            ring if ring == self.root => cross(p, c, 8.0, ink),
+            _ => back_arrow(p, c, 10.0, ink),
+        }
     }
 }
 
 fn paint_ring(p: &Painter, c: Pos2, ring: Ring, radius: f32, alpha: f32, glow: &[f32; 8]) {
-    p.circle_filled(c, radius, SURFACE.gamma_multiply(alpha));
+    let k = radius / DISC;
+    p.circle(c, radius, BASE.gamma_multiply(alpha), Stroke::new(1.0_f32, BASE_EDGE.gamma_multiply(alpha)));
     let half = slice_width(ring) / 2.0;
     // Labels keep their size, so they only appear once there is room.
-    let text = alpha * ((radius / DISC - 0.6) / 0.4).clamp(0.0, 1.0);
+    let text = alpha * ((k - 0.6) / 0.4).clamp(0.0, 1.0);
+    let n = items(ring).len();
     for (i, it) in items(ring).iter().enumerate() {
         let middle = angle(ring, i);
         let soon = it.kind == Kind::Soon;
-        // Hovering inverts a slice to white on black.
         let hot = if soon { 0.0 } else { glow[i] };
+        let tile = |grow: f32| tile_outline(c, middle - half, middle + half, n, k, grow);
+
+        // soft drop shadow, then the tile itself
+        for (grow, a) in [(5.0, 0.025), (2.5, 0.04), (1.0, 0.05)] {
+            let pts: Vec<Pos2> = tile(grow).into_iter().map(|q| q + vec2(0.0, 2.5 * k)).collect();
+            fill_tile(p, &pts, Color32::from_black_alpha((a * 255.0 * alpha) as u8));
+        }
+        let outline = tile(0.0);
+        let fill = lerp_color(SURFACE, ACCENT_FILL, hot).gamma_multiply(alpha);
+        fill_tile(p, &outline, fill);
         if hot > 0.01 {
-            let fill = lerp_color(SURFACE, INK, hot).gamma_multiply(alpha);
-            paint_slice(p, c, radius, middle - half, middle + half, fill);
+            // glowing accent rim
+            p.add(PathShape::closed_line(tile(1.5), Stroke::new(5.0_f32, ACCENT.gamma_multiply(0.15 * hot * alpha))));
+            p.add(PathShape::closed_line(outline, Stroke::new(2.2_f32, ACCENT.gamma_multiply(hot * alpha))));
+        } else {
+            p.add(PathShape::closed_line(outline, Stroke::new(1.0_f32, TILE_EDGE.gamma_multiply(alpha))));
         }
-        let ink = if soon { MUTED } else { lerp_color(INK, SURFACE, hot) }.gamma_multiply(text);
-        let pos = c + Vec2::angled(middle) * LABEL * (radius / DISC);
-        let line = |dy: f32, s: &str, size: f32| {
-            let at = pos + Vec2::new(0.0, dy);
-            p.text(at, Align2::CENTER_CENTER, s, FontId::proportional(size), ink);
-        };
-        line(-10.0, it.icon, 26.0);
-        line(14.0, it.label, 14.0);
+
+        let label_ink = if soon { SOFT_TEXT } else { lerp_color(TEXT, ACCENT_TEXT, hot) }.gamma_multiply(text);
+        let icon_ink = if soon { SOFT_TEXT } else { lerp_color(TEXT, ACCENT_TEXT, hot) }.gamma_multiply(text);
+        let pos = c + Vec2::angled(middle) * LABEL * k;
+        let dy = if soon { -6.0 } else { 0.0 };
+        draw_icon(p, pos + vec2(0.0, dy - 12.0), it.icon, icon_ink);
+        p.text(pos + vec2(0.0, dy + 13.0), Align2::CENTER_CENTER, it.label, FontId::proportional(14.0), label_ink);
         if soon {
-            line(28.0, "soon", 10.0);
+            let at = pos + vec2(0.0, dy + 31.0);
+            let pill = Rect::from_center_size(at, vec2(36.0, 15.0));
+            p.rect_filled(pill, Rounding::same(7.5), PILL.gamma_multiply(text));
+            p.text(at, Align2::CENTER_CENTER, "soon", FontId::proportional(10.0), SOFT_TEXT.gamma_multiply(text));
         }
     }
-    let stroke = Stroke::new(LINE, INK.gamma_multiply(alpha));
-    for i in 0..items(ring).len() {
-        let edge = Vec2::angled(angle(ring, i) + half);
-        p.line_segment([c + edge * HUB.min(radius), c + edge * radius], stroke);
-    }
-    p.circle_stroke(c, radius, stroke);
 }
 
-/// Filled from the center; the hub is painted on top later.
-fn paint_slice(p: &Painter, c: Pos2, radius: f32, from: f32, to: f32, fill: Color32) {
-    const STEPS: u32 = 48;
+/// Outline of one tile: an annular sector between `from` and `to` with straight gaps of
+/// constant width to its neighbours and rounded corners. `grow` inflates it (for shadows).
+fn tile_outline(c: Pos2, from: f32, to: f32, count: usize, k: f32, grow: f32) -> Vec<Pos2> {
+    let ri = TILE_INNER * k - grow;
+    let ro = TILE_OUTER * k + grow;
+    let g = if count > 1 { (GAP * k / 2.0 - grow).max(0.0) } else { 0.0 };
+    let r = (CORNER * k + grow).min((ro - ri) / 3.0);
+    let full_circle = count <= 1;
+    // point at radius `rho` on the straight edge parallel to the ray at `edge`, pushed inward
+    let side = |edge: f32, sign: f32, rho: f32| {
+        let a = edge + sign * (g / rho.max(1.0)).clamp(-1.0, 1.0).asin();
+        c + Vec2::angled(a) * rho
+    };
+    let arc = |rho: f32, a0: f32, a1: f32, out: &mut Vec<Pos2>| {
+        let steps = ((a1 - a0).abs() * rho / 4.0).ceil().max(2.0) as usize;
+        for s in 0..=steps {
+            let a = a0 + (a1 - a0) * s as f32 / steps as f32;
+            out.push(c + Vec2::angled(a) * rho);
+        }
+    };
+    if full_circle {
+        let mut pts = Vec::new();
+        arc(ro, 0.0, TAU, &mut pts);
+        return pts;
+    }
+    let quad = |a: Pos2, ctrl: Pos2, b: Pos2, out: &mut Vec<Pos2>| {
+        for s in 1..8 {
+            let t = s as f32 / 8.0;
+            let u = 1.0 - t;
+            out.push(pos2(
+                u * u * a.x + 2.0 * u * t * ctrl.x + t * t * b.x,
+                u * u * a.y + 2.0 * u * t * ctrl.y + t * t * b.y,
+            ));
+        }
+    };
+    let angle_at = |p: Pos2| (p - c).angle();
+    // corners (sharp) and the points where the rounding starts on each edge
+    let o0 = side(from, 1.0, ro);
+    let o1 = side(to, -1.0, ro);
+    let i0 = side(from, 1.0, ri);
+    let i1 = side(to, -1.0, ri);
+    let oa0 = angle_at(o0) + r / ro;
+    let oa1 = unwrap_after(angle_at(o1), oa0) - r / ro;
+    let ia1 = unwrap_after(angle_at(i1), angle_at(i0)) - r / ri;
+    let ia0 = angle_at(i0) + r / ri;
+
+    let mut pts = Vec::new();
+    arc(ro, oa0, oa1, &mut pts);
+    quad(c + Vec2::angled(oa1) * ro, o1, side(to, -1.0, ro - r), &mut pts);
+    pts.push(side(to, -1.0, ri + r));
+    quad(side(to, -1.0, ri + r), i1, c + Vec2::angled(ia1) * ri, &mut pts);
+    arc(ri, ia1, ia0, &mut pts);
+    quad(c + Vec2::angled(ia0) * ri, i0, side(from, 1.0, ri + r), &mut pts);
+    pts.push(side(from, 1.0, ro - r));
+    quad(side(from, 1.0, ro - r), o0, c + Vec2::angled(oa0) * ro, &mut pts);
+    pts
+}
+
+/// `a` shifted by whole turns so it is not smaller than `base`.
+fn unwrap_after(a: f32, base: f32) -> f32 {
+    let mut a = a;
+    while a < base {
+        a += TAU;
+    }
+    while a - base > TAU {
+        a -= TAU;
+    }
+    a
+}
+
+/// Fill a tile outline. Tiles are not convex (the inner edge curves in), so split the outline
+/// into its outer and inner halves and stitch a triangle strip between them.
+fn fill_tile(p: &Painter, pts: &[Pos2], fill: Color32) {
+    if pts.len() < 4 || fill.a() == 0 {
+        return;
+    }
+    let c = pts.iter().fold(Vec2::ZERO, |acc, q| acc + q.to_vec2()) / pts.len() as f32;
+    let center = c.to_pos2();
+    // closed full ring (single tile): a simple fan works
+    let n = pts.len();
+    let far = |q: &Pos2| (*q - center).length();
+    let max_r = pts.iter().map(far).fold(0.0, f32::max);
+    let min_r = pts.iter().map(far).fold(f32::MAX, f32::min);
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(c, fill);
-    for i in 0..=STEPS {
-        let a = from + (to - from) * i as f32 / STEPS as f32;
-        mesh.colored_vertex(c + Vec2::angled(a) * radius, fill);
+    if max_r - min_r < 1.0 {
+        mesh.colored_vertex(center, fill);
+        for (i, q) in pts.iter().enumerate() {
+            mesh.colored_vertex(*q, fill);
+            mesh.add_triangle(0, i as u32 + 1, ((i + 1) % n) as u32 + 1);
+        }
+        p.add(mesh);
+        return;
+    }
+    // Two chains from the middle of one straight side to the middle of the other.
+    // The straight sides are the points `ro - r` and `ri + r` pushed explicitly: find the
+    // longest two segments, they are the straight sides.
+    let mut seg: Vec<(f32, usize)> = (0..n).map(|i| ((pts[(i + 1) % n] - pts[i]).length(), i)).collect();
+    seg.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut s1, mut s2) = (seg[0].1, seg[1].1);
+    if s1 > s2 {
+        std::mem::swap(&mut s1, &mut s2);
+    }
+    let mid = |i: usize| pts[i] + (pts[(i + 1) % n] - pts[i]) * 0.5;
+    let mut a = vec![mid(s1)];
+    a.extend_from_slice(&pts[s1 + 1..=s2]);
+    a.push(mid(s2));
+    let mut b = vec![mid(s1)];
+    b.extend(pts[..=s1].iter().rev().copied());
+    b.extend(pts[s2 + 1..].iter().rev().copied());
+    b.push(mid(s2));
+    let (a, b) = (resample(&a, 64), resample(&b, 64));
+    for i in 0..a.len() {
+        mesh.colored_vertex(a[i], fill);
+        mesh.colored_vertex(b[i], fill);
         if i > 0 {
-            mesh.add_triangle(0, i, i + 1);
+            let j = 2 * i as u32;
+            mesh.add_triangle(j - 2, j - 1, j);
+            mesh.add_triangle(j - 1, j + 1, j);
         }
     }
     p.add(mesh);
+}
+
+fn resample(line: &[Pos2], count: usize) -> Vec<Pos2> {
+    let mut len = vec![0.0];
+    for w in line.windows(2) {
+        len.push(len.last().unwrap() + (w[1] - w[0]).length());
+    }
+    let total = *len.last().unwrap();
+    let mut out = Vec::with_capacity(count);
+    let mut j = 0;
+    for s in 0..count {
+        let d = total * s as f32 / (count - 1) as f32;
+        while j + 2 < len.len() && len[j + 1] < d {
+            j += 1;
+        }
+        let span = (len[j + 1] - len[j]).max(1e-4);
+        out.push(line[j] + (line[j + 1] - line[j]) * ((d - len[j]) / span).clamp(0.0, 1.0));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------- line icons
+
+fn draw_icon(p: &Painter, c: Pos2, icon: Icon, ink: Color32) {
+    let st = Stroke::new(2.0_f32, ink);
+    let rr = |p: &Painter, r: Rect| p.rect_stroke(r, Rounding::same(3.5), st);
+    match icon {
+        Icon::Image => {
+            let r = Rect::from_center_size(c, vec2(26.0, 21.0));
+            rr(p, r);
+            p.circle_filled(r.min + vec2(7.5, 7.0), 2.4, ink);
+            // Two filled mountains.
+            for shape in [
+                [(-12.0, 9.5), (-12.0, 5.5), (-6.0, 0.0), (1.0, 6.5), (1.0, 9.5)],
+                [(-3.0, 9.5), (-3.0, 7.5), (6.0, -1.5), (12.0, 4.5), (12.0, 9.5)],
+            ] {
+                let points = shape.iter().map(|&(x, y)| c + vec2(x, y)).collect();
+                p.add(Shape::convex_polygon(points, ink, Stroke::NONE));
+            }
+        }
+        Icon::Video => {
+            let body = Rect::from_min_size(c + vec2(-12.0, -4.0), vec2(24.0, 15.0));
+            rr(p, body);
+            let a = c + vec2(-12.0, -6.0);
+            let b = c + vec2(11.0, -12.0);
+            p.add(Shape::convex_polygon(vec![a, b, b + vec2(0.8, 4.5), a + vec2(0.8, 4.5)], Color32::TRANSPARENT, st));
+            for t in [0.3f32, 0.55, 0.8] {
+                let q = a + (b - a) * t;
+                p.line_segment([q + vec2(0.0, 4.4), q + vec2(3.0, 0.0)], st);
+            }
+            p.line_segment([body.min + vec2(0.0, 5.0), body.right_top() + vec2(0.0, 5.0)], Stroke::new(1.4_f32, ink));
+        }
+        Icon::Docs | Icon::Pdf => {
+            let (w, h, fold) = (20.0, 25.0, 7.0);
+            let tl = c + vec2(-w / 2.0, -h / 2.0);
+            let pts = vec![
+                tl,
+                tl + vec2(w - fold, 0.0),
+                tl + vec2(w, fold),
+                tl + vec2(w, h),
+                tl + vec2(0.0, h),
+            ];
+            p.add(PathShape::closed_line(pts, st));
+            p.add(Shape::line(vec![tl + vec2(w - fold, 0.0), tl + vec2(w - fold, fold), tl + vec2(w, fold)], st));
+            if icon == Icon::Docs {
+                for (y, len) in [(12.0, 11.0), (16.5, 11.0), (21.0, 7.0)] {
+                    p.line_segment([tl + vec2(4.5, y), tl + vec2(4.5 + len, y)], Stroke::new(1.6_f32, ink));
+                }
+            } else {
+                p.text(c + vec2(0.0, 4.0), Align2::CENTER_CENTER, "PDF", FontId::proportional(7.5), ink);
+            }
+        }
+        Icon::Crop => {
+            p.add(Shape::line(vec![c + vec2(-7.0, -13.0), c + vec2(-7.0, 7.0), c + vec2(13.0, 7.0)], st));
+            p.add(Shape::line(vec![c + vec2(-13.0, -7.0), c + vec2(7.0, -7.0), c + vec2(7.0, 13.0)], st));
+        }
+        Icon::Resize => {
+            p.rect_stroke(Rect::from_center_size(c + vec2(-4.0, 4.0), vec2(14.0, 14.0)), Rounding::same(2.5), st);
+            let (a, b) = (c + vec2(0.0, 0.0), c + vec2(11.0, -11.0));
+            p.line_segment([a, b], st);
+            p.add(Shape::line(vec![b + vec2(-6.5, 0.0), b, b + vec2(0.0, 6.5)], st));
+        }
+        Icon::Convert => {
+            arc_arrow(p, c, 10.0, -2.6, -0.2, ink);
+            arc_arrow(p, c, 10.0, 0.55, 2.95, ink);
+        }
+        Icon::Keyboard => {
+            let r = Rect::from_center_size(c, vec2(28.0, 18.0));
+            rr(p, r);
+            for row in 0..2 {
+                for col in 0..5 {
+                    p.circle_filled(r.min + vec2(5.5 + col as f32 * 4.3, 5.5 + row as f32 * 4.0), 1.1, ink);
+                }
+            }
+            p.line_segment([r.min + vec2(8.0, 13.5), r.min + vec2(20.0, 13.5)], st);
+        }
+        Icon::Power => {
+            let pts: Vec<Pos2> = (0..=24)
+                .map(|i| {
+                    let a = -1.0f32 + (TAU - 2.0 * 0.95) * i as f32 / 24.0 - FRAC_PI_2 + 2.0 * 0.95 - 1.0;
+                    c + Vec2::angled(a) * 11.0
+                })
+                .collect();
+            p.add(Shape::line(pts, st));
+            p.line_segment([c + vec2(0.0, -13.0), c + vec2(0.0, -2.0)], st);
+        }
+    }
+}
+
+fn arc_arrow(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, ink: Color32) {
+    let st = Stroke::new(2.0_f32, ink);
+    let pts: Vec<Pos2> = (0..=16).map(|i| c + Vec2::angled(a0 + (a1 - a0) * i as f32 / 16.0) * r).collect();
+    let tip = *pts.last().unwrap();
+    let dir = (tip - pts[pts.len() - 2]).normalized();
+    let n = vec2(-dir.y, dir.x);
+    p.add(Shape::line(pts, st));
+    p.add(Shape::line(vec![tip - dir * 5.0 + n * 4.0, tip, tip - dir * 5.0 - n * 4.0], st));
+}
+
+fn gear(p: &Painter, c: Pos2, r: f32, ink: Color32) {
+    let st = Stroke::new(2.0_f32, ink);
+    // outline alternating between tooth tips and the body
+    let teeth = 8;
+    let mut pts = Vec::new();
+    for i in 0..teeth {
+        let base = TAU * i as f32 / teeth as f32;
+        let w = TAU / teeth as f32;
+        for (da, rad) in [(-0.30, r * 0.78), (-0.17, r), (0.17, r), (0.30, r * 0.78)] {
+            pts.push(c + Vec2::angled(base + da * w * 1.6) * rad);
+        }
+    }
+    p.add(PathShape::closed_line(pts, st));
+    p.circle_stroke(c, r * 0.36, st);
+}
+
+fn cross(p: &Painter, c: Pos2, r: f32, ink: Color32) {
+    let st = Stroke::new(2.2_f32, ink);
+    p.line_segment([c + vec2(-r, -r), c + vec2(r, r)], st);
+    p.line_segment([c + vec2(-r, r), c + vec2(r, -r)], st);
+}
+
+fn back_arrow(p: &Painter, c: Pos2, r: f32, ink: Color32) {
+    let st = Stroke::new(2.2_f32, ink);
+    p.line_segment([c + vec2(-r, 0.0), c + vec2(r, 0.0)], st);
+    p.add(Shape::line(vec![c + vec2(-r * 0.3, -r * 0.7), c + vec2(-r, 0.0), c + vec2(-r * 0.3, r * 0.7)], st));
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {

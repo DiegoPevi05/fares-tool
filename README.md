@@ -39,7 +39,8 @@ The editor shows only the image and is used with the mouse:
 
 - **Drag** corners or edges to crop or resize. When cropping, drag on the image to draw a new area.
 - **Click a corner** for exact X, Y, width, height, ratio and file format.
-- **Bottom button** (or Enter) saves a new file next to the original, which is never changed. The editor continues with the new file.
+- **Bottom button** saves a new file next to the original, which is never changed. The editor continues with the new file.
+- **Enter** asks where to save, with which name and format, then closes the editor.
 - **Right-click** to switch tools, **Esc** to close.
 
 On Linux only the editor is available.

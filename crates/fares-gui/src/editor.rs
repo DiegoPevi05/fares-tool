@@ -1,7 +1,7 @@
 //! Image editor: a frameless window with just the image. Crop and resize by
 //! dragging handles; clicking a corner opens exact values and the file format.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Area, Color32, ColorImage, CursorIcon, DragValue, FontId, Id, Key,
@@ -91,6 +91,8 @@ struct Editor {
     /// (ok, text, time it appeared)
     toast: Option<(bool, String, f64)>,
     window_fitted: bool,
+    /// Enter was pressed: open the "Save as" window after this frame.
+    ask_where: bool,
 }
 
 impl Editor {
@@ -112,13 +114,14 @@ impl Editor {
             popup: None,
             toast: None,
             window_fitted: false,
+            ask_where: false,
         };
         if let Some(path) = file {
             if app.load(ctx, path) {
                 if tool.is_none() {
                     app.menu = Some(RadialMenu::new(Ring::Image, 0.0));
                 }
-                app.say(ctx, true, "Click a corner for exact values  ·  Right-click for tools");
+                app.say(ctx, true, "Click a corner for exact values  ·  Right-click for tools  ·  Enter to save as");
             }
         }
         app
@@ -172,14 +175,55 @@ impl Editor {
         };
     }
 
-    fn save(&mut self, ctx: &egui::Context) {
-        let Some(l) = &self.loaded else { return };
+    /// A free name next to the current image.
+    fn suggested_output(&self) -> Option<PathBuf> {
+        let l = self.loaded.as_ref()?;
         let suffix = match self.tool {
             Tool::Crop => "cropped",
             Tool::Resize => "resized",
             Tool::Convert => "converted",
         };
-        let out = unused_output(&l.path, suffix, self.format);
+        Some(unused_output(&l.path, suffix, self.format))
+    }
+
+    /// Save to the place and name chosen in the "Save as" window, then close
+    /// the editor. The file extension decides the format.
+    fn save_as(&mut self, ctx: &egui::Context, chosen: PathBuf) {
+        let Some(l) = &self.loaded else { return };
+        let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        };
+        if same(&chosen, &l.path) {
+            self.say(ctx, false, "That is the open image. Choose another name.");
+            return;
+        }
+        let typed = chosen.extension().and_then(|e| e.to_str()).and_then(|e| e.parse().ok());
+        let out = match typed {
+            Some(format) => {
+                self.format = format;
+                chosen
+            }
+            None => {
+                let mut name = chosen.into_os_string();
+                name.push(format!(".{}", self.format.extension()));
+                let out = PathBuf::from(name);
+                // The window only asked about replacing the name without extension.
+                if out.exists() {
+                    self.say(ctx, false, "That file already exists. Choose another name.");
+                    return;
+                }
+                out
+            }
+        };
+        if self.save(ctx, out).is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    /// Returns the file written; errors are shown to the user.
+    fn save(&mut self, ctx: &egui::Context, out: PathBuf) -> Option<PathBuf> {
+        let l = self.loaded.as_ref()?;
         let (converter, c) = (ImageConverter::new(), self.crop);
         let result = match self.tool {
             Tool::Crop => converter.crop(&l.path, c.x, c.y, c.w, c.h, Some(&out)),
@@ -190,14 +234,11 @@ impl Editor {
             Tool::Convert => converter.convert(&l.path, self.format, Some(&out)),
         };
         match result {
-            // Continue on the result, so crop + resize can be chained.
-            Ok(path) => {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                if self.load(ctx, path) {
-                    self.say(ctx, true, format!("Saved {name}"));
-                }
+            Ok(path) => Some(path),
+            Err(e) => {
+                self.say(ctx, false, e.to_string());
+                None
             }
-            Err(e) => self.say(ctx, false, e.to_string()),
         }
     }
 
@@ -219,8 +260,15 @@ impl Editor {
 }
 
 impl eframe::App for Editor {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
         self.frame(ctx);
+        if std::mem::take(&mut self.ask_where) {
+            let chosen = self.suggested_output().and_then(|p| choose_output(window, &p, self.format));
+            if let Some(path) = chosen {
+                self.save_as(ctx, path);
+            }
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -264,8 +312,17 @@ impl Editor {
 
         if self.menu.is_none() && self.loaded.is_some() {
             self.show_popup(ctx);
-            if self.show_save_button(ctx) || enter {
-                self.save(ctx);
+            if self.show_save_button(ctx) {
+                let saved = self.suggested_output().and_then(|out| self.save(ctx, out));
+                // Continue on the result, so crop + resize can be chained.
+                if let Some(path) = saved {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    if self.load(ctx, path) {
+                        self.say(ctx, true, format!("Saved {name}"));
+                    }
+                }
+            } else if enter {
+                self.ask_where = true;
             }
         }
         self.show_toast(ctx);
@@ -577,6 +634,27 @@ impl Editor {
     }
 }
 
+/// The system "Save as" window. None = cancelled.
+fn choose_output(
+    window: &eframe::Frame,
+    suggestion: &Path,
+    format: ImageFormat,
+) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_parent(window).set_title("Save as");
+    if let Some(dir) = suggestion.parent() {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(name) = suggestion.file_name() {
+        dialog = dialog.set_file_name(name.to_string_lossy());
+    }
+    // The first type is the preselected one.
+    let others = ImageFormat::ALL.into_iter().filter(|&f| f != format);
+    for f in std::iter::once(format).chain(others) {
+        dialog = dialog.add_filter(f.label(), &[f.extension()]);
+    }
+    dialog.save_file()
+}
+
 fn handle_pos(r: Rect, (sx, sy): (i8, i8)) -> Pos2 {
     r.center() + vec2(sx as f32 * r.width(), sy as f32 * r.height()) / 2.0
 }
@@ -845,7 +923,8 @@ mod tests {
         d.settle();
         assert_eq!(d.editor.crop, PixelRect { x: 0, y: 0, w: 300, h: 1312 });
         assert!(!d.dir.join("a_cropped.png").exists(), "Enter in a field must not save");
-        d.key(Key::Enter);
+        assert!(!d.editor.ask_where, "Enter in a field must not open Save as");
+        d.click(d.save_button());
         assert_eq!(d.saved("a_cropped.png"), [300, 1312]);
     }
 
@@ -865,7 +944,7 @@ mod tests {
         d.settle();
         assert_eq!(d.editor.ratio, Some((16, 9)));
         assert_eq!((d.editor.crop.w, d.editor.crop.h), (320, 180));
-        d.key(Key::Enter);
+        d.click(d.save_button());
         assert_eq!(d.saved("a_cropped.png"), [320, 180]);
     }
 
@@ -885,6 +964,46 @@ mod tests {
         let mut d = Driver::new("convert", Tool::Convert);
         d.click(d.save_button());
         assert_eq!(d.saved("a_converted.jpg"), [780, 1312]);
+    }
+
+    #[test]
+    fn enter_saves_to_the_chosen_place_and_name() {
+        for tool in [Tool::Crop, Tool::Resize, Tool::Convert] {
+            let mut d = Driver::new("saveas", tool);
+            d.editor.crop = PixelRect { x: 10, y: 20, w: 300, h: 200 };
+            d.editor.size = [300, 200];
+            d.key(Key::Enter);
+            assert!(d.editor.ask_where);
+            std::fs::create_dir_all(d.dir.join("other")).unwrap();
+            let ctx = d.ctx.clone();
+            d.editor.save_as(&ctx, d.dir.join("other/my photo.jpg"));
+            let size = if tool == Tool::Convert { [780, 1312] } else { [300, 200] };
+            assert_eq!(d.saved("other/my photo.jpg"), size, "{tool:?}");
+            let bytes = std::fs::read(d.dir.join("other/my photo.jpg")).unwrap();
+            assert_eq!(bytes[..2], [0xFF, 0xD8], "the extension decides the format");
+            assert_eq!(d.saved("a.png"), [780, 1312]);
+            d.settle();
+            assert!(d.closed(), "saving with Enter closes the editor");
+        }
+    }
+
+    #[test]
+    fn save_as_protects_existing_files() {
+        let mut d = Driver::new("protect", Tool::Crop);
+        d.editor.crop = PixelRect { x: 0, y: 0, w: 50, h: 50 };
+        let ctx = d.ctx.clone();
+        // The open image, also when spelled differently.
+        d.editor.save_as(&ctx, d.dir.join("a.png"));
+        #[cfg(windows)]
+        d.editor.save_as(&ctx, d.dir.join("A.PNG"));
+        // "a" would become a.png without the window having asked.
+        d.editor.save_as(&ctx, d.dir.join("a"));
+        assert_eq!(d.saved("a.png"), [780, 1312]);
+        d.settle();
+        assert!(!d.closed(), "nothing was saved, so the editor stays open");
+        // Unknown extensions get the current format added.
+        d.editor.save_as(&ctx, d.dir.join("photo.v2"));
+        assert_eq!(d.saved("photo.v2.png"), [50, 50]);
     }
 
     #[test]
