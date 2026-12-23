@@ -1,5 +1,6 @@
 //! Video window: the picture, a timeline, and one button. Cut keeps the part
-//! between two handles, Frame saves the picture being shown.
+//! between two handles, Frame saves the picture being shown, Convert writes
+//! another format.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -8,12 +9,12 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Area, Color32, ColorImage, CursorIcon, DragValue, FontId, Id, Key,
+    self, pos2, vec2, Align2, Area, Color32, ColorImage, ComboBox, CursorIcon, DragValue, FontId, Id, Key,
     Order, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
     ViewportCommand,
 };
 use tool_image::{ImageConverter, ImageFormat};
-use tool_video::{unused_output, Frame, Info, Player, VideoReader};
+use tool_video::{ffmpeg, unused_output, Format, Frame, Info, Player, VideoReader};
 
 use crate::draw::{button, separator};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
@@ -63,14 +64,6 @@ impl Source {
     fn open(ctx: &egui::Context, path: &Path) -> Self {
         let wanted = Arc::new((Mutex::new(Wanted::default()), Condvar::new()));
         let (tx, messages) = mpsc::channel();
-        let (sound, sound_path, sound_ctx) = (tx.clone(), path.to_owned(), ctx.clone());
-        std::thread::spawn(move || {
-            // Without sound the video still plays, silently.
-            if let Ok(player) = Player::open(&sound_path) {
-                let _ = sound.send(Message::Sound(player));
-                sound_ctx.request_repaint();
-            }
-        });
         let (requests, ctx, path) = (wanted.clone(), ctx.clone(), path.to_owned());
         let thread = std::thread::spawn(move || {
             let send = |m| {
@@ -82,6 +75,15 @@ impl Source {
                 Err(e) => return send(Message::Failed(e.to_string())),
             };
             send(Message::Opened(reader.info()));
+            let (sound, sound_path, sound_ctx) = (tx.clone(), path.clone(), ctx.clone());
+            let ffmpeg = reader.uses_ffmpeg();
+            std::thread::spawn(move || {
+                // Without sound the video still plays, silently.
+                if let Ok(player) = Player::open(&sound_path, ffmpeg) {
+                    let _ = sound.send(Message::Sound(player));
+                    sound_ctx.request_repaint();
+                }
+            });
             let mut shown = None;
             let (lock, wake) = &*requests;
             loop {
@@ -206,6 +208,8 @@ struct VideoEditor {
     playing: Option<Playing>,
     grab: Option<Grab>,
     format: ImageFormat,
+    /// What Convert makes
+    target: Format,
     job: Option<Job>,
     menu: Option<RadialMenu>,
     menu_pos: Option<Pos2>,
@@ -235,6 +239,7 @@ impl VideoEditor {
             playing: None,
             grab: None,
             format: ImageFormat::Png,
+            target: Format::Mp4,
             job: None,
             menu: None,
             menu_pos: None,
@@ -299,7 +304,7 @@ impl VideoEditor {
         let Some(info) = self.info else { return };
         // From the beginning if there is nothing left to play.
         if self.at >= self.play_end(info) - 1.5 / info.fps {
-            self.at = if self.tool == VideoTool::Cut { self.start } else { 0.0 };
+            self.at = if self.trims() { self.start } else { 0.0 };
         }
         if let Some(p) = &self.player {
             p.play(self.at);
@@ -309,10 +314,27 @@ impl VideoEditor {
 
     /// Playing stops at the end of the part to keep.
     fn play_end(&self, info: Info) -> f64 {
-        match self.tool {
-            VideoTool::Cut if self.at <= self.end => self.end,
-            _ => info.duration,
+        if self.trims() && self.at <= self.end { self.end } else { info.duration }
+    }
+
+    /// Whether the two handles are there.
+    fn trims(&self) -> bool {
+        self.tool != VideoTool::Frame
+    }
+
+    /// Start and end, or None for the whole video.
+    fn part(&self) -> Option<(f64, f64)> {
+        let whole = self.start <= 0.0 && self.info.is_some_and(|i| self.end >= i.duration);
+        (!whole).then_some((self.start, self.end))
+    }
+
+    /// Says so if something needed is not installed.
+    fn can_save(&mut self, ctx: &egui::Context) -> bool {
+        let missing = self.tool == VideoTool::Convert && !ffmpeg::available();
+        if missing {
+            self.toast.say(ctx, false, ffmpeg::CONVERT_HINT);
         }
+        !missing
     }
 
     fn advance(&mut self, ctx: &egui::Context) {
@@ -373,6 +395,7 @@ impl VideoEditor {
     fn suggested_output(&self) -> PathBuf {
         match self.tool {
             VideoTool::Cut => unused_output(&self.path, "cut", "mp4"),
+            VideoTool::Convert => unused_output(&self.path, "converted", self.target.extension()),
             VideoTool::Frame => {
                 let time = self.shown.as_ref().map_or(0.0, |s| s.time);
                 let name = format!("frame_{}", time_text(time).replace(':', "-"));
@@ -384,6 +407,10 @@ impl VideoEditor {
     fn types(&self) -> Vec<(&'static str, &'static str)> {
         match self.tool {
             VideoTool::Cut => vec![("MP4", "mp4")],
+            VideoTool::Convert => {
+                let others = Format::ALL.into_iter().filter(|&f| f != self.target);
+                std::iter::once(self.target).chain(others).map(|f| (f.label(), f.extension())).collect()
+            }
             VideoTool::Frame => {
                 let others = FORMATS.into_iter().filter(|&f| f != self.format);
                 std::iter::once(self.format).chain(others).map(|f| (f.label(), f.extension())).collect()
@@ -415,6 +442,11 @@ impl VideoEditor {
             self.toast.say(ctx, false, "That is the open video. Choose another name.");
             return;
         }
+        // The name decides, also if it was typed with another ending.
+        let ending = out.extension().unwrap_or_default();
+        if let Some(f) = Format::ALL.into_iter().find(|f| ending.eq_ignore_ascii_case(f.extension())) {
+            self.target = f;
+        }
         self.save(ctx, out, true);
     }
 
@@ -426,6 +458,17 @@ impl VideoEditor {
                 let (start, end, repaint) = (self.start, self.end, ctx.clone());
                 Job::start(ctx, close, move |cancel, percent| {
                     tool_video::cut(&input, start, end, &out, cancel, |p| {
+                        percent.store((p * 100.0) as u32, Ordering::Relaxed);
+                        repaint.request_repaint();
+                    })
+                    .map(|()| out)
+                    .map_err(|e| e.to_string())
+                })
+            }
+            VideoTool::Convert => {
+                let (part, format, repaint) = (self.part(), self.target, ctx.clone());
+                Job::start(ctx, close, move |cancel, percent| {
+                    tool_video::convert(&input, part, format, &out, cancel, |p| {
                         percent.store((p * 100.0) as u32, Ordering::Relaxed);
                         repaint.request_repaint();
                     })
@@ -478,7 +521,7 @@ impl VideoEditor {
                     self.step(forward);
                 }
             }
-            if pressed(Key::Enter) && self.ready() {
+            if pressed(Key::Enter) && self.ready() && self.can_save(ctx) {
                 self.pause();
                 self.ask_where = true;
             }
@@ -567,7 +610,7 @@ impl VideoEditor {
         let length = info.duration.max(0.001);
         let x = |t: f64| area.min.x + (t / length) as f32 * area.width();
         let time = |p: Pos2| ((p.x - area.min.x) / area.width()) as f64 * length;
-        let cut = self.tool == VideoTool::Cut;
+        let cut = self.trims();
 
         if self.menu.is_none() {
             let resp = ui.interact(area.expand2(vec2(12.0, 0.0)), Id::new("timeline"), Sense::click_and_drag());
@@ -637,8 +680,14 @@ impl VideoEditor {
                         (Some(j), VideoTool::Cut) => {
                             format!("Cutting {}%  ·  Cancel", j.percent.load(Ordering::Relaxed))
                         }
+                        (Some(j), VideoTool::Convert) => {
+                            format!("Converting {}%  ·  Cancel", j.percent.load(Ordering::Relaxed))
+                        }
                         (Some(_), VideoTool::Frame) => "Saving…".into(),
                         (None, VideoTool::Cut) => format!("Cut  {}  MP4", time_text(self.end - self.start)),
+                        (None, VideoTool::Convert) => {
+                            format!("Convert  {}  {}", time_text(self.end - self.start), self.target.label())
+                        }
                         (None, VideoTool::Frame) => {
                             format!("Save frame  {} × {}  {}", info.width, info.height, self.format.label())
                         }
@@ -652,8 +701,10 @@ impl VideoEditor {
         match &self.job {
             Some(j) => j.cancel.store(true, Ordering::Relaxed),
             None => {
-                let out = self.suggested_output();
-                self.save(ctx, out, false);
+                if self.can_save(ctx) {
+                    let out = self.suggested_output();
+                    self.save(ctx, out, false);
+                }
             }
         }
     }
@@ -679,6 +730,20 @@ impl VideoEditor {
                         self.set(what, v);
                     }
                 }
+            }
+            VideoTool::Convert => {
+                ui.label("To");
+                ComboBox::from_id_salt("target")
+                    .selected_text(self.target.label())
+                    .width(70.0)
+                    .height(320.0)
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(210.0);
+                        for f in Format::ALL {
+                            let text = format!("{}  ·  {}", f.label(), f.purpose());
+                            ui.selectable_value(&mut self.target, f, text);
+                        }
+                    });
             }
             VideoTool::Frame => {
                 for (forward, name) in [(false, "Previous frame (Left)"), (true, "Next frame (Right)")] {
@@ -935,6 +1000,40 @@ mod tests {
         d.until("the picture", |e| e.job.is_none());
         assert_eq!(d.picture("mine.jpg"), first - 1);
         assert!(d.closed);
+    }
+
+    #[test]
+    fn converts_with_the_mouse_only() {
+        let mut d = Driver::new("convert", VideoTool::Convert);
+        if !ffmpeg::available() {
+            return;
+        }
+        d.click(d.save_button());
+        d.until("the video", |e| e.job.is_none());
+        assert_eq!(d.frames("v_converted.mp4"), (0, FRAMES - 1));
+        // Choose from the list: everything in it must be inside the window.
+        let panel = d.ctx.memory(|m| m.area_rect("save")).unwrap();
+        assert!(panel.min.x >= 0.0 && panel.max.x <= 400.0_f32.max(WINDOW.x));
+        assert!(panel.width() <= 400.0, "wider than the smallest window: {}", panel.width());
+        let list = pos2(panel.max.x - 40.0, panel.min.y + 24.0);
+        d.click(list);
+        let popup = d.ctx.memory(|m| m.layer_id_at(list - vec2(20.0, 60.0))).unwrap();
+        assert_eq!(popup.order, Order::Foreground, "the list opens upwards");
+        let area = d.ctx.memory(|m| m.area_rect(popup.id)).unwrap();
+        assert!(Rect::from_min_size(Pos2::ZERO, WINDOW).contains_rect(area), "{area:?}");
+        d.click(area.left_bottom() + vec2(40.0, -15.0));
+        assert_eq!(d.ed().target, Format::Wav);
+        // A part, with the format taken from the name.
+        let (a, b) = (d.on_timeline(0.0), d.on_timeline(60.0));
+        d.drag(a, b);
+        let start = (d.ed().start * FPS as f64).round() as usize;
+        assert!(start.abs_diff(60) <= 1);
+        let (ctx, out) = (d.ctx.clone(), d.dir.join("mine.mkv"));
+        d.ed().save_as(&ctx, out);
+        d.until("the video", |e| e.job.is_none());
+        assert_eq!(d.frames("mine.mkv"), (start, FRAMES - 1));
+        assert!(d.closed);
+        assert_eq!(d.files(), ["mine.mkv", "v.mp4", "v_converted.mp4"]);
     }
 
     #[test]

@@ -1,10 +1,15 @@
-//! Video tool: read single frames and cut a part of a video. Uses the
-//! decoders and encoders of Windows, so nothing else has to be installed.
+//! Video tool: read single frames, cut a part of a video, convert it. Uses the
+//! decoders and encoders of Windows, and FFmpeg for what Windows cannot read.
 
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
+mod convert;
+#[cfg(windows)]
 mod cut;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod ffmpeg;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]
@@ -13,13 +18,18 @@ mod reader;
 #[doc(hidden)]
 pub mod sample;
 #[cfg(windows)]
+pub use convert::{convert, Format};
+#[cfg(windows)]
 pub use cut::cut;
 #[cfg(windows)]
 pub use player::Player;
 #[cfg(windows)]
 pub use reader::{Frame, Info, VideoReader};
 
-pub const EXTENSIONS: [&str; 7] = ["mp4", "mov", "mkv", "m4v", "webm", "avi", "wmv"];
+pub const EXTENSIONS: [&str; 18] = [
+    "mp4", "mov", "mkv", "m4v", "webm", "avi", "wmv", "mxf", "flv", "f4v", "mpg", "mpeg", "ts", "mts",
+    "m2ts", "vob", "3gp", "ogv",
+];
 
 pub fn is_supported_video(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);

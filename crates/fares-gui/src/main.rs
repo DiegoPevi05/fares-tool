@@ -2,7 +2,7 @@
 //!   fares-gui                       stay in the background, open the menu with the shortcut
 //!   fares-gui FILE                  show the image tools for FILE once
 //!   fares-gui --tool crop [FILE]    open the editor (asks for a file if none is given)
-//!   fares-gui --video cut [FILE]    cut a video, or save one of its frames with "frame"
+//!   fares-gui --video cut [FILE]    cut a video; also "frame" to save a picture, or "convert"
 //!   fares-gui --screenshot          choose an area of the screen and open it in the editor
 //!   fares-gui --background          like no arguments, without opening the menu now
 //!   fares-gui --settings            choose the shortcut
@@ -60,6 +60,7 @@ impl Tool {
 pub enum VideoTool {
     Cut,
     Frame,
+    Convert,
 }
 
 impl VideoTool {
@@ -67,6 +68,7 @@ impl VideoTool {
         match self {
             Self::Cut => "cut",
             Self::Frame => "frame",
+            Self::Convert => "convert",
         }
     }
 }
@@ -96,8 +98,8 @@ fn main() -> eframe::Result<()> {
         }
         if first == Some("--video") {
             let id = args.get(1).and_then(|a| a.to_str());
-            let Some(tool) = [VideoTool::Cut, VideoTool::Frame].into_iter().find(|t| Some(t.id()) == id) else {
-                eprintln!("usage: fares-gui --video cut|frame [FILE]");
+            let Some(tool) = [VideoTool::Cut, VideoTool::Frame, VideoTool::Convert].into_iter().find(|t| Some(t.id()) == id) else {
+                eprintln!("usage: fares-gui --video cut|frame|convert [FILE]");
                 std::process::exit(2);
             };
             return match args.get(2).map(PathBuf::from).or_else(|| pick("video", &tool_video::EXTENSIONS)) {

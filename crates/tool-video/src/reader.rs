@@ -14,6 +14,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
+use crate::ffmpeg;
+
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
@@ -47,19 +49,18 @@ struct Sample {
 
 /// How to turn the decoder's output into a picture.
 #[derive(Clone, Copy, Default)]
-struct Layout {
+pub(crate) struct Layout {
     /// Size of the buffer, which can be larger than the picture.
-    coded: [usize; 2],
+    pub coded: [usize; 2],
     /// Visible part: x, y, width, height
-    visible: [usize; 4],
-    bt709: bool,
-    full_range: bool,
+    pub visible: [usize; 4],
+    pub bt709: bool,
+    pub full_range: bool,
     /// Clockwise quarter turns needed to show it upright.
-    turns: u32,
+    pub turns: u32,
 }
 
-/// Belongs to the thread that opened it.
-pub struct VideoReader {
+pub(crate) struct WindowsReader {
     reader: IMFSourceReader,
     layout: Layout,
     info: Info,
@@ -118,7 +119,73 @@ fn pair(t: &IMFMediaType, key: &GUID) -> Option<[u32; 2]> {
     Some([(v >> 32) as u32, v as u32])
 }
 
+/// Belongs to the thread that opened it.
+pub struct VideoReader(Engine);
+
+enum Engine {
+    Windows(WindowsReader),
+    Ffmpeg(ffmpeg::Reader),
+}
+
 impl VideoReader {
+    /// With Windows' own decoders if possible, otherwise with FFmpeg.
+    pub fn open(path: &Path) -> Result<Self> {
+        match WindowsReader::open(path) {
+            Ok(r) => Ok(Self(Engine::Windows(r))),
+            Err(_) if ffmpeg::available() => Self::open_with_ffmpeg(path),
+            Err(e) => Err(ToolError::Other(format!("{e}. {}", ffmpeg::HINT))),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn open_with_ffmpeg(path: &Path) -> Result<Self> {
+        ffmpeg::Reader::open(path).map(|r| Self(Engine::Ffmpeg(r)))
+    }
+
+    pub fn uses_ffmpeg(&self) -> bool {
+        matches!(self.0, Engine::Ffmpeg(_))
+    }
+
+    pub fn info(&self) -> Info {
+        match &self.0 {
+            Engine::Windows(r) => r.info(),
+            Engine::Ffmpeg(r) => r.info(),
+        }
+    }
+
+    /// The frame shown at `seconds`. With `max_side`, larger pictures are
+    /// reduced for display.
+    pub fn frame_at(&mut self, seconds: f64, max_side: Option<usize>) -> Result<Frame> {
+        self.go(seconds)?;
+        self.picture(max_side)
+    }
+
+    /// Move to the frame shown at `seconds` and return when it starts.
+    pub fn go(&mut self, seconds: f64) -> Result<f64> {
+        match &mut self.0 {
+            Engine::Windows(r) => r.go(seconds),
+            Engine::Ffmpeg(r) => r.go(seconds),
+        }
+    }
+
+    /// Start time of the frame after the current one, if there is one.
+    pub fn next_time(&self) -> Option<f64> {
+        match &self.0 {
+            Engine::Windows(r) => r.next_time(),
+            Engine::Ffmpeg(r) => r.next_time(),
+        }
+    }
+
+    /// The current frame.
+    pub fn picture(&self, max_side: Option<usize>) -> Result<Frame> {
+        match &self.0 {
+            Engine::Windows(r) => r.picture(max_side),
+            Engine::Ffmpeg(r) => r.picture(max_side),
+        }
+    }
+}
+
+impl WindowsReader {
     pub fn open(path: &Path) -> Result<Self> {
         start_media_foundation()?;
         // The graphics card is much faster with large videos, but does not
@@ -126,12 +193,16 @@ impl VideoReader {
         let attempt = |hardware| unsafe {
             let mut reader = Self::open_in(path, hardware)?;
             reader.go_to(0)?;
+            // Many videos begin a few frames late, which the stated duration
+            // leaves out. Without this the last frames could not be reached.
+            let late = reader.current.as_ref().map_or(0, |c| c.time.max(0));
+            reader.info.duration += late as f64 / TICKS;
             Ok(reader)
         };
         attempt(true).or_else(|_| attempt(false)).map_err(|e| {
             match unsafe { format_name(path) } {
                 Some(name) => ToolError::Other(format!("Windows cannot read this kind of video ({name})")),
-                None => failed("Cannot read this video")(e),
+                None => failed("Windows cannot read this video")(e),
             }
         })
     }
@@ -261,13 +332,6 @@ impl VideoReader {
         }
     }
 
-    /// The frame shown at `seconds`. With `max_side`, larger pictures are
-    /// reduced for display.
-    pub fn frame_at(&mut self, seconds: f64, max_side: Option<usize>) -> Result<Frame> {
-        self.go(seconds)?;
-        self.picture(max_side)
-    }
-
     /// Move to the frame shown at `seconds` and return when it starts.
     pub fn go(&mut self, seconds: f64) -> Result<f64> {
         // Times are rounded in files, so allow for a little less than exact.
@@ -302,7 +366,7 @@ impl VideoReader {
 }
 
 /// NV12 to upright RGBA, taking every n-th pixel if it exceeds `max_side`.
-fn convert(nv12: &[u8], l: &Layout, max_side: Option<usize>) -> Option<(usize, usize, Vec<u8>)> {
+pub(crate) fn convert(nv12: &[u8], l: &Layout, max_side: Option<usize>) -> Option<(usize, usize, Vec<u8>)> {
     let [cw, ch] = l.coded;
     let [vx, vy, vw, vh] = l.visible;
     if vw == 0 || vh == 0 || nv12.len() < cw * ch * 3 / 2 {

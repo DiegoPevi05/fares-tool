@@ -131,6 +131,7 @@ fn items(ring: Ring) -> &'static [Item] {
                 &[
                     item(Icon::Cut, "Cut", Kind::Run(Action::Video(VideoTool::Cut))),
                     item(Icon::Frame, "Frame", Kind::Run(Action::Video(VideoTool::Frame))),
+                    item(Icon::Convert, "Convert", Kind::Run(Action::Video(VideoTool::Convert))),
                 ]
             }
         }
