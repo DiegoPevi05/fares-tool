@@ -7,6 +7,7 @@ use std::process::Command;
 use eframe::egui::{self, Color32, ViewportCommand};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tool_image::ImageConverter;
+use tool_video::is_supported_video;
 
 use crate::platform::{self, Event, Overlay};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
@@ -68,7 +69,14 @@ impl Launcher {
         match action {
             Action::Tool(tool) => {
                 let mut args = vec!["--tool".as_ref(), tool.id().as_ref()];
-                if let Some(file) = self.file() {
+                if let Some(file) = self.file().filter(|f| ImageConverter::is_supported_image(f)) {
+                    args.push(file.as_os_str());
+                }
+                spawn(&args);
+            }
+            Action::Video(tool) => {
+                let mut args = vec!["--video".as_ref(), tool.id().as_ref()];
+                if let Some(file) = self.file().filter(|f| is_supported_video(f)) {
                     args.push(file.as_os_str());
                 }
                 spawn(&args);
@@ -96,7 +104,11 @@ impl eframe::App for Launcher {
                 Event::Opened => {
                     self.overlay.reset_clicks();
                     self.selection = None;
-                    let root = if self.one_shot.is_some() { Ring::Edit } else { Ring::Main };
+                    let root = match &self.one_shot {
+                        Some(file) if is_supported_video(file) => Ring::Video,
+                        Some(_) => Ring::Edit,
+                        None => Ring::Main,
+                    };
                     self.menu = Some(RadialMenu::new(root, now));
                 }
                 Event::CloseRequested => {
@@ -105,7 +117,7 @@ impl eframe::App for Launcher {
                     }
                 }
                 Event::Selection(path) => {
-                    self.selection = path.filter(|p| ImageConverter::is_supported_image(p));
+                    self.selection = path;
                 }
                 Event::ShortcutTaken => {
                     spawn(&["--settings".as_ref(), "--taken".as_ref()]);

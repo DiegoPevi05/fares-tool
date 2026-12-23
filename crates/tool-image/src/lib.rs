@@ -204,12 +204,12 @@ impl ImageConverter {
         save(img.into(), input, output, format_from_path(output)?)
     }
 
-    /// Write raw RGBA pixels, such as a screenshot.
-    pub fn write_png(path: &Path, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
+    /// Write raw RGBA pixels, such as a screenshot. The format follows the
+    /// file extension.
+    pub fn write_pixels(path: &Path, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
         let img = image::RgbaImage::from_raw(width, height, rgba)
             .ok_or_else(|| ToolError::InvalidInput("wrong number of pixels".into()))?;
-        img.save_with_format(path, image::ImageFormat::Png)
-            .map_err(|e| ToolError::Other(format!("cannot write {}: {e}", path.display())))
+        save(img.into(), Path::new(""), path, format_from_path(path)?).map(|_| ())
     }
 
     /// Crop the rectangle starting at (`x`, `y`) with size `width` x `height`.

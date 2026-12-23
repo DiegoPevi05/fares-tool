@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::theme::{circle_shadow, SURFACE};
-use crate::Tool;
+use crate::{Tool, VideoTool};
 
 /// Radius of the whole menu. The overlay window must be at least twice this.
 pub const DISC: f32 = 150.0;
@@ -53,12 +53,14 @@ pub enum Ring {
     Image,
     /// What can be done with an image that is already open.
     Edit,
+    Video,
     App,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Tool(Tool),
+    Video(VideoTool),
     Screenshot,
     Shortcut,
     Quit,
@@ -83,6 +85,8 @@ enum Icon {
     Convert,
     Draw,
     Screenshot,
+    Cut,
+    Frame,
     Keyboard,
     Power,
 }
@@ -103,7 +107,7 @@ fn items(ring: Ring) -> &'static [Item] {
             const {
                 &[
                     item(Icon::Image, "Image", Kind::Open(Ring::Image)),
-                    item(Icon::Video, "Video", Kind::Soon),
+                    item(Icon::Video, "Video", Kind::Open(Ring::Video)),
                     item(Icon::Pdf, "PDF", Kind::Soon),
                     item(Icon::Docs, "Docs", Kind::Soon),
                 ]
@@ -122,6 +126,14 @@ fn items(ring: Ring) -> &'static [Item] {
         }
         // The same without Screenshot, which comes last.
         Ring::Edit => items(Ring::Image).split_last().map_or(&[], |(_, rest)| rest),
+        Ring::Video => {
+            const {
+                &[
+                    item(Icon::Cut, "Cut", Kind::Run(Action::Video(VideoTool::Cut))),
+                    item(Icon::Frame, "Frame", Kind::Run(Action::Video(VideoTool::Frame))),
+                ]
+            }
+        }
         Ring::App => {
             const {
                 &[
@@ -136,7 +148,7 @@ fn items(ring: Ring) -> &'static [Item] {
 fn parent(ring: Ring) -> Option<Ring> {
     match ring {
         Ring::Main | Ring::Edit => None,
-        Ring::Image | Ring::App => Some(Ring::Main),
+        Ring::Image | Ring::Video | Ring::App => Some(Ring::Main),
     }
 }
 
@@ -640,6 +652,26 @@ fn draw_icon(p: &Painter, c: Pos2, icon: Icon, ink: Color32) {
             ));
             p.circle_stroke(r.center(), 5.0, st);
         }
+        Icon::Cut => {
+            // Scissors
+            for side in [-1.0f32, 1.0] {
+                p.circle_stroke(c + vec2(side * 7.0, 8.5), 4.0, st);
+                p.line_segment([c + vec2(side * 4.8, 5.0), c + vec2(-side * 6.5, -13.0)], st);
+            }
+        }
+        Icon::Frame => {
+            // A strip of film
+            let r = Rect::from_center_size(c, vec2(27.0, 21.0));
+            rr(p, r);
+            for x in [r.min.x + 6.0, r.max.x - 6.0] {
+                p.vline(x, r.y_range(), Stroke::new(1.6_f32, ink));
+            }
+            for y in [-5.0, 0.0, 5.0] {
+                for x in [r.min.x + 3.0, r.max.x - 3.0] {
+                    p.circle_filled(pos2(x, c.y + y), 1.1, ink);
+                }
+            }
+        }
         Icon::Keyboard => {
             let r = Rect::from_center_size(c, vec2(28.0, 18.0));
             rr(p, r);
@@ -714,7 +746,7 @@ fn ease_out(t: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [Ring; 4] = [Ring::Main, Ring::Image, Ring::Edit, Ring::App];
+    const ALL: [Ring; 5] = [Ring::Main, Ring::Image, Ring::Edit, Ring::Video, Ring::App];
 
     /// Menu whose opening animation is over, pointer resting on the hub.
     fn ready() -> RadialMenu {

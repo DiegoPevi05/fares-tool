@@ -171,7 +171,7 @@ impl Picker {
         let dir = std::env::temp_dir().join("fares");
         let file = dir.join(format!("screenshot_{}.png", platform::timestamp()));
         let result = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
-            ImageConverter::write_png(&file, area[2] as u32, area[3] as u32, self.capture.cut(area))
+            ImageConverter::write_pixels(&file, area[2] as u32, area[3] as u32, self.capture.cut(area))
                 .map_err(|e| e.to_string())
         });
         match result {

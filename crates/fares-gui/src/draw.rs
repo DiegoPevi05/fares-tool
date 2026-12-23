@@ -383,12 +383,12 @@ fn rgb([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn separator(ui: &mut Ui) {
+pub fn separator(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(5.0, BUTTON.y), Sense::hover());
     ui.painter().vline(r.center().x, r.y_range().shrink(5.0), Stroke::new(1.0_f32, LINE));
 }
 
-fn button(
+pub fn button(
     ui: &mut Ui,
     on: bool,
     enabled: bool,

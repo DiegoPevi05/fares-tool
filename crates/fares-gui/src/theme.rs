@@ -6,6 +6,8 @@ use eframe::egui::{
 
 pub const SURFACE: Color32 = Color32::WHITE;
 pub const INK: Color32 = Color32::from_rgb(17, 17, 17);
+/// Secondary text
+pub const MUTED: Color32 = Color32::from_rgb(120, 120, 120);
 pub const LINE: Color32 = Color32::from_rgb(222, 222, 222);
 pub const ERROR: Color32 = Color32::from_rgb(190, 30, 30);
 

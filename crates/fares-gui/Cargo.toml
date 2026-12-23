@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 fares-core = { workspace = true }
 tool-image = { workspace = true }
+tool-video = { workspace = true }
 eframe = { workspace = true }
 rfd = "0.15"
 

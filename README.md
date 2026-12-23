@@ -6,6 +6,7 @@ Suite of small tools with a shared core, CLI, and radial "Sunflower" GUI.
 
 - `crates/fares-core` – shared `Tool` trait + `ToolError`
 - `crates/tool-image` – image converter, resizer, and cropper (`ImageConverter`), pure logic
+- `crates/tool-video` – reads single frames and cuts videos with the decoders built into Windows
 - `crates/fares-cli`  – CLI binary `fares` (one subcommand per tool)
 - `crates/fares-gui`  – `eframe`/`egui` GUI with the radial **FARES** sunflower menu
 
@@ -24,6 +25,7 @@ The menu opens once, then Fares waits in the background:
 - **Hover or click** a category (Image) to open its options. Hover or click the center to go back.
 - **Click** a tool to use it. Crop, Resize, Convert and Draw open the image selected in Explorer, or ask for a file.
 - **Image > Screenshot** freezes the screen: drag an area, or click for the whole monitor. It opens in the editor, ready to draw on. Nothing is kept until you save it (by default in Pictures\Screenshots).
+- **Video > Cut** keeps the part between two handles and saves it as MP4. **Video > Frame** saves the picture being shown.
 - **Settings** is the center of the main menu.
 - **Settings > Shortcut** changes the shortcut to another key combination or a mouse button (middle or side buttons). It is saved in `%APPDATA%\fares\shortcut.txt`.
 - **Settings > Quit** stops Fares.
@@ -33,6 +35,7 @@ Other ways to start it:
 ```powershell
 fares-gui.exe photo.png               # image menu for one file
 fares-gui.exe --tool crop photo.png   # straight to the editor
+fares-gui.exe --video cut clip.mp4    # or: --video frame clip.mp4
 fares-gui.exe --screenshot            # choose an area of the screen
 fares-gui.exe --background            # wait for the shortcut, without opening the menu now
 fares-gui.exe --settings              # choose the shortcut
@@ -47,7 +50,14 @@ The editor shows only the image and is used with the mouse:
 - **Enter** asks where to save, with which name and format, then closes the editor.
 - **Right-click** to switch tools, **Esc** to close.
 
-On Linux only the editor is available.
+The video window works the same way (bottom button, Enter, right-click, Esc), and:
+
+- **Space** or a click on the picture plays with sound; Cut stops at the end handle.
+- **Left/Right** go one frame back or forward, with Shift one second.
+- **Start and End** can be typed: `12.5`, `1:02.5` or `1:00:00`.
+- MP4 and MOV files keep their format; MKV and others are encoded again. Windows cannot read Apple ProRes or H.264 4:2:2 files.
+
+On Linux only the image editor is available.
 
 To start with Windows, the registry value `Fares` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` runs the program with `--background`. It can be turned off in Task Manager > Startup apps.
 

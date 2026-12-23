@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Area, Color32, ColorImage, CursorIcon, DragValue, FontId, Id, Key,
-    Order, Pos2, Rect, ResizeDirection, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui,
+    Order, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui,
     Vec2, ViewportCommand,
 };
 use tool_image::{unused_output, ImageConverter, ImageFormat};
@@ -13,16 +13,12 @@ use tool_image::{unused_output, ImageConverter, ImageFormat};
 use crate::draw::{self, Marks};
 use crate::geometry::{drag_crop, drag_resize, fit_ratio, match_ratio, Grab, PixelRect};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
-use crate::theme::{self, circle_shadow, shadow, ERROR, INK, LINE, SURFACE};
+use crate::theme::{self, circle_shadow, shadow, INK, SURFACE};
+use crate::window::{self, choose_output, pill, same_file, Toast, BAR, MARGIN};
 use crate::Tool;
 
-const BAR: f32 = 32.0;
-/// Space around the image so its corner handles are easy to grab.
-const MARGIN: f32 = 20.0;
-const MIN_SIZE: Vec2 = vec2(400.0, 440.0);
 const MAX_PIXELS: u32 = 16384;
 const HANDLE_REACH: f32 = 14.0;
-const TOAST_SECONDS: f64 = 5.0;
 
 const CORNERS: [(i8, i8); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
 const EDGES: [(i8, i8); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
@@ -39,18 +35,9 @@ const RATIOS: [(&str, Option<(u32, u32)>); 7] = [
 
 /// With `temp`, `file` is a screenshot that is deleted when the editor closes.
 pub fn run(file: Option<PathBuf>, tool: Option<Tool>, temp: bool) -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Fares")
-            .with_inner_size([920.0, 680.0])
-            .with_min_inner_size(MIN_SIZE)
-            .with_decorations(false),
-        centered: true,
-        ..Default::default()
-    };
     eframe::run_native(
         "Fares",
-        options,
+        window::options(),
         Box::new(move |cc| {
             let temp = file.clone().filter(|_| temp);
             let mut editor = Editor::new(&cc.egui_ctx, file, tool);
@@ -95,8 +82,7 @@ struct Editor {
     format: ImageFormat,
     drag: Option<Drag>,
     popup: Option<Popup>,
-    /// (ok, text, time it appeared)
-    toast: Option<(bool, String, f64)>,
+    toast: Toast,
     window_fitted: bool,
     /// Enter was pressed: open the "Save as" window after this frame.
     ask_where: bool,
@@ -130,7 +116,7 @@ impl Editor {
             format: ImageFormat::Png,
             drag: None,
             popup: None,
-            toast: None,
+            toast: Toast::default(),
             window_fitted: false,
             ask_where: false,
             marks: Marks::new(),
@@ -152,7 +138,7 @@ impl Editor {
     }
 
     fn say(&mut self, ctx: &egui::Context, ok: bool, text: impl Into<String>) {
-        self.toast = Some((ok, text.into(), ctx.input(|i| i.time)));
+        self.toast.say(ctx, ok, text);
     }
 
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) -> bool {
@@ -223,11 +209,7 @@ impl Editor {
     /// the editor. The file extension decides the format.
     fn save_as(&mut self, ctx: &egui::Context, chosen: PathBuf) {
         let Some(l) = &self.loaded else { return };
-        let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => a == b,
-        };
-        if same(&chosen, &l.path) {
+        if same_file(&chosen, &l.path) {
             self.say(ctx, false, "That is the open image. Choose another name.");
             return;
         }
@@ -285,30 +267,18 @@ impl Editor {
             }
         }
     }
-
-    /// Once: make the window hug the image, centered on the monitor.
-    fn fit_window(&mut self, ctx: &egui::Context) {
-        let monitor = ctx.input(|i| i.viewport().monitor_size);
-        let (false, Some(l), Some(monitor)) = (self.window_fitted, &self.loaded, monitor) else {
-            return;
-        };
-        self.window_fitted = true;
-        let panel = if self.tool == Tool::Draw { draw::PANEL } else { 0.0 };
-        let chrome = vec2(2.0 * MARGIN, 2.0 * MARGIN + BAR + panel);
-        let room = monitor * 0.85 - chrome;
-        let image = vec2(l.size[0] as f32, l.size[1] as f32) / ctx.pixels_per_point();
-        let scale = (room.x / image.x).min(room.y / image.y).min(1.0);
-        let window = (image * scale + chrome).max(MIN_SIZE).round();
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(window));
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(((monitor - window) / 2.0).to_pos2()));
-    }
 }
 
 impl eframe::App for Editor {
-    fn update(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.frame(ctx);
         if std::mem::take(&mut self.ask_where) {
-            let chosen = self.suggested_output().and_then(|p| choose_output(window, &p, self.format));
+            let chosen = self.suggested_output().and_then(|p| {
+                // The first type is the preselected one.
+                let others = ImageFormat::ALL.into_iter().filter(|&f| f != self.format);
+                let types: Vec<_> = std::iter::once(self.format).chain(others).map(|f| (f.label(), f.extension())).collect();
+                choose_output(frame, &p, &types)
+            });
             if let Some(path) = chosen {
                 self.save_as(ctx, path);
             }
@@ -323,7 +293,10 @@ impl Editor {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        self.fit_window(ctx);
+        if let (false, Some(l)) = (self.window_fitted, &self.loaded) {
+            let panel = if self.tool == Tool::Draw { draw::PANEL } else { 0.0 };
+            self.window_fitted = window::fit(ctx, l.size, panel);
+        }
         // While a number is being typed, Enter only confirms that number.
         let enter = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Enter));
 
@@ -335,8 +308,8 @@ impl Editor {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(SURFACE))
             .show(ctx, |ui| {
-                let window = ui.max_rect();
-                let mut canvas = window;
+                let whole = ui.max_rect();
+                let mut canvas = whole;
                 canvas.min.y += BAR;
                 self.canvas(ui, canvas);
                 if let Some(menu) = &mut self.menu {
@@ -352,7 +325,7 @@ impl Editor {
                         _ => {}
                     }
                 }
-                window_chrome(ui, window);
+                window::chrome(ui, whole);
             });
 
         if self.menu.is_none() && self.loaded.is_some() {
@@ -370,7 +343,9 @@ impl Editor {
                 self.ask_where = true;
             }
         }
-        self.show_toast(ctx);
+        // Never cover what the user is working on.
+        let busy = self.popup.is_some() || self.drag.is_some() || self.marks.dragging();
+        self.toast.show(ctx, busy);
     }
 
     /// Draw the image and handle dragging, corner clicks and right-click.
@@ -654,64 +629,12 @@ impl Editor {
                         });
                         ui.add_space(6.0);
                     }
-                    let text = RichText::new(text).size(15.0).strong().color(INK);
-                    ui.spacing_mut().button_padding.x = 18.0;
-                    let button = egui::Button::new(text).fill(SURFACE).rounding(18.0);
-                    let button = button
-                        .min_size(vec2(150.0, 36.0))
-                        .wrap_mode(egui::TextWrapMode::Extend);
-                    // The shadow goes below the button, whose size is known only after it.
-                    let below = ui.painter().add(egui::Shape::Noop);
-                    let resp = ui.add(button);
-                    ui.painter().set(below, shadow(18.0, 0.45).as_shape(resp.rect, 18.0));
-                    resp.clicked()
+                    pill(ui, &text)
                 })
                 .inner
             })
             .inner
     }
-
-    fn show_toast(&mut self, ctx: &egui::Context) {
-        let Some((ok, text, since)) = &self.toast else { return };
-        let left = TOAST_SECONDS - (ctx.input(|i| i.time) - since);
-        // Never cover what the user is working on.
-        if left <= 0.0 || self.popup.is_some() || self.drag.is_some() || self.marks.dragging() {
-            self.toast = None;
-            return;
-        }
-        Area::new(Id::new("toast"))
-            .order(Order::Tooltip)
-            .interactable(false)
-            .anchor(Align2::CENTER_TOP, vec2(0.0, BAR + 10.0))
-            .show(ctx, |ui| {
-                theme::panel().show(ui, |ui| {
-                    let color = if *ok { INK } else { ERROR };
-                    ui.label(RichText::new(text).color(color));
-                });
-            });
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
-    }
-}
-
-/// The system "Save as" window. None = cancelled.
-fn choose_output(
-    window: &eframe::Frame,
-    suggestion: &Path,
-    format: ImageFormat,
-) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().set_parent(window).set_title("Save as");
-    if let Some(dir) = suggestion.parent() {
-        dialog = dialog.set_directory(dir);
-    }
-    if let Some(name) = suggestion.file_name() {
-        dialog = dialog.set_file_name(name.to_string_lossy());
-    }
-    // The first type is the preselected one.
-    let others = ImageFormat::ALL.into_iter().filter(|&f| f != format);
-    for f in std::iter::once(format).chain(others) {
-        dialog = dialog.add_filter(f.label(), &[f.extension()]);
-    }
-    dialog.save_file()
 }
 
 fn handle_pos(r: Rect, (sx, sy): (i8, i8)) -> Pos2 {
@@ -737,85 +660,6 @@ fn cursor(grab: Grab) -> CursorIcon {
         Grab::Move => CursorIcon::Move,
         Grab::New => CursorIcon::Crosshair,
     }
-}
-
-/// Minimize, maximize, close; drag the top strip to move, the borders to resize.
-fn window_chrome(ui: &mut Ui, window: Rect) {
-    let ctx = ui.ctx().clone();
-    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    let toggle = ViewportCommand::Maximized(!maximized);
-
-    let bar = Rect::from_min_size(window.min, vec2(window.width(), BAR));
-    let strip = ui.interact(bar, Id::new("bar"), Sense::click_and_drag());
-    let edge = if maximized { None } else { window_edge(&ctx, window) };
-    if let Some(direction) = edge {
-        ctx.set_cursor_icon(match direction {
-            ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
-            ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
-            ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
-            _ => CursorIcon::ResizeNeSw,
-        });
-        if ctx.input(|i| i.pointer.primary_pressed()) {
-            ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
-        }
-    } else if strip.double_clicked() {
-        ctx.send_viewport_cmd(toggle.clone());
-    } else if strip.drag_started_by(egui::PointerButton::Primary) {
-        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-    }
-
-    // Without it a white window has no visible border on a white background.
-    ui.painter().rect_stroke(window.shrink(0.5), 0.0, Stroke::new(1.0_f32, LINE));
-
-    let commands = [ViewportCommand::Close, toggle, ViewportCommand::Minimized(true)];
-    for (i, command) in commands.into_iter().enumerate() {
-        let size = vec2(44.0, BAR);
-        let min = pos2(bar.right() - size.x * (i + 1) as f32, bar.top());
-        let rect = Rect::from_min_size(min, size);
-        let resp = ui.interact(rect, Id::new(("window button", i)), Sense::click());
-        if resp.hovered() {
-            let fill = if i == 0 { Color32::from_rgb(196, 43, 28) } else { Color32::from_black_alpha(18) };
-            ui.painter().rect_filled(rect, 0.0, fill);
-        }
-        let ink = if i == 0 && resp.hovered() { SURFACE } else { INK };
-        let line = Stroke::new(1.2_f32, ink);
-        let icon = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
-        match i {
-            0 => {
-                ui.painter().line_segment([icon.left_top(), icon.right_bottom()], line);
-                ui.painter().line_segment([icon.right_top(), icon.left_bottom()], line);
-            }
-            1 => {
-                ui.painter().rect_stroke(icon, 1.0, line);
-            }
-            _ => {
-                ui.painter().hline(icon.x_range(), icon.center().y, line);
-            }
-        }
-        if resp.clicked() {
-            ctx.send_viewport_cmd(command);
-        }
-    }
-}
-
-fn window_edge(ctx: &egui::Context, window: Rect) -> Option<ResizeDirection> {
-    let p = ctx.input(|i| i.pointer.hover_pos())?;
-    let near = 5.0;
-    let west = p.x < window.left() + near;
-    let east = p.x > window.right() - near;
-    let north = p.y < window.top() + near;
-    let south = p.y > window.bottom() - near;
-    Some(match (north, south, west, east) {
-        (true, _, true, _) => ResizeDirection::NorthWest,
-        (true, _, _, true) => ResizeDirection::NorthEast,
-        (_, true, true, _) => ResizeDirection::SouthWest,
-        (_, true, _, true) => ResizeDirection::SouthEast,
-        (true, ..) => ResizeDirection::North,
-        (_, true, ..) => ResizeDirection::South,
-        (_, _, true, _) => ResizeDirection::West,
-        (_, _, _, true) => ResizeDirection::East,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

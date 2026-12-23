@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fares-core", "crates/tool-image", "crates/fares-cli", "crates/fares-gui"]
+members = ["crates/fares-core", "crates/tool-image", "crates/tool-video", "crates/fares-cli", "crates/fares-gui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,3 +13,8 @@ clap = { version = "4", features = ["derive"] }
 eframe = "0.29"
 fares-core = { path = "crates/fares-core" }
 tool-image = { path = "crates/tool-image" }
+tool-video = { path = "crates/tool-video" }
+
+# Pictures are converted pixel by pixel, which is too slow without this.
+[profile.dev.package.tool-video]
+opt-level = 2
