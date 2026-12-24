@@ -1,0 +1,19 @@
+[package]
+name = "tool-clipboard"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fares-core = { workspace = true }
+image = { workspace = true }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.58", features = ["Win32_Graphics_Gdi", "Win32_System_StationsAndDesktops"] }

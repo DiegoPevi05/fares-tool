@@ -1,16 +1,16 @@
-//! Small window to choose the shortcut that opens the menu.
+//! Small window to choose the shortcuts that open the menu.
 
 use eframe::egui::{self, Event, Key, PointerButton, RichText};
 
 use crate::platform;
-use crate::shortcut::{Button, Shortcut};
-use crate::theme::{self, ERROR, INK, SURFACE};
+use crate::shortcut::{Button, Shortcut, Shortcuts};
+use crate::theme::{self, ERROR, INK, MUTED, SURFACE};
 
 pub fn run(taken: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Fares - Shortcut")
-            .with_inner_size([420.0, 270.0])
+            .with_inner_size([460.0, 270.0])
             .with_resizable(false),
         centered: true,
         ..Default::default()
@@ -21,35 +21,71 @@ pub fn run(taken: bool) -> eframe::Result<()> {
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::Theme::Light);
             cc.egui_ctx.set_visuals(theme::visuals());
-            let current = Shortcut::load();
+            let current = Shortcuts::load();
+            let key = current.key.map(|k| k.to_string()).unwrap_or_default();
             let message = taken.then(|| {
-                (false, format!("{current} is used by another program. Choose a different one."))
+                (false, format!("{key} is used by another program. Choose a different one."))
             });
-            Ok(Box::new(Settings { current, recording: taken, message }))
+            Ok(Box::new(Settings { current, recording: taken.then_some(false), message }))
         }),
     )
 }
 
 struct Settings {
-    current: Shortcut,
-    recording: bool,
+    current: Shortcuts,
+    /// Waiting for a key (false) or a mouse button (true)
+    recording: Option<bool>,
     message: Option<(bool, String)>,
 }
 
 impl Settings {
     fn apply(&mut self, new: Shortcut) {
-        self.message = Some(if !new.is_safe() {
-            (false, "Add Ctrl or Alt to that key, or use F1-F24.".into())
-        } else if new != self.current && !platform::is_available(new) {
-            (false, format!("{new} is used by another program."))
+        if !new.is_safe() {
+            self.message = Some((false, "Add Ctrl or Alt to that key, or use F1-F24.".into()));
+        } else if ![self.current.key, self.current.mouse].contains(&Some(new)) && !platform::is_available(new) {
+            self.message = Some((false, format!("{new} is used by another program.")));
         } else {
-            match new.save() {
-                Ok(()) => {
-                    self.current = new;
-                    self.recording = false;
-                    (true, format!("Saved. {new} opens the menu."))
-                }
-                Err(e) => (false, format!("Could not save: {e}")),
+            let mut all = self.current;
+            *(if new.is_mouse() { &mut all.mouse } else { &mut all.key }) = Some(new);
+            self.save(all, format!("Saved. {new} opens the menu."));
+        }
+    }
+
+    fn save(&mut self, all: Shortcuts, done: String) {
+        self.message = Some(match all.save() {
+            Ok(()) => {
+                self.current = all;
+                self.recording = None;
+                (true, done)
+            }
+            Err(e) => (false, format!("Could not save: {e}")),
+        });
+    }
+
+    fn row(&mut self, ui: &mut egui::Ui, mouse: bool) {
+        let now = if mouse { self.current.mouse } else { self.current.key };
+        let recording = self.recording == Some(mouse);
+        ui.horizontal(|ui| {
+            ui.set_height(44.0);
+            ui.add_sized([76.0, 30.0], egui::Label::new(if mouse { "Mouse" } else { "Keyboard" }));
+            let text = match now {
+                _ if recording && mouse => "Press a button…".into(),
+                _ if recording => "Press keys…".into(),
+                Some(s) => s.to_string(),
+                None => "None".into(),
+            };
+            let text = RichText::new(text).size(19.0).strong().color(if now.is_some() || recording { INK } else { MUTED });
+            ui.add_sized([180.0, 30.0], egui::Label::new(text));
+            if ui.button(if recording { "Cancel" } else { "Change" }).clicked() {
+                self.recording = (!recording).then_some(mouse);
+                self.message = None;
+            }
+            // One has to stay.
+            let other = if mouse { self.current.key } else { self.current.mouse };
+            if now.is_some() && other.is_some() && !recording && ui.button("Remove").clicked() {
+                let mut all = self.current;
+                *(if mouse { &mut all.mouse } else { &mut all.key }) = None;
+                self.save(all, "Removed.".into());
             }
         });
     }
@@ -57,40 +93,25 @@ impl Settings {
 
 impl eframe::App for Settings {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if self.recording {
-            if let Some(new) = ctx.input(|i| i.events.iter().find_map(recorded)) {
+        if let Some(mouse) = self.recording {
+            let new = ctx.input(|i| i.events.iter().filter_map(recorded).find(|s| s.is_mouse() == mouse));
+            if let Some(new) = new {
                 self.apply(new);
             }
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(SURFACE).inner_margin(24.0))
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label("Open the Fares menu with");
-                    ui.add_space(10.0);
-                    let text = if self.recording {
-                        "Press keys or a mouse button…".to_owned()
-                    } else {
-                        self.current.to_string()
-                    };
-                    ui.label(RichText::new(text).size(24.0).strong().color(INK));
-                    ui.add_space(14.0);
-                    if ui.button(if self.recording { "Cancel" } else { "Change shortcut" }).clicked() {
-                        self.recording = !self.recording;
-                        self.message = None;
-                    }
-                    ui.add_space(14.0);
-                    ui.weak("Examples: Ctrl+Alt+F, F9, middle button, side buttons, Ctrl+middle button.");
-                    ui.add_space(10.0);
-                    if let Some((ok, message)) = &self.message {
-                        let color = if *ok {
-                            INK
-                        } else {
-                            ERROR
-                        };
-                        ui.colored_label(color, message);
-                    }
-                });
+                ui.label("Open the Fares menu with");
+                ui.add_space(8.0);
+                self.row(ui, false);
+                self.row(ui, true);
+                ui.add_space(8.0);
+                ui.weak("Examples: Ctrl+Alt+F or F9; middle button, side buttons or Ctrl+middle button.");
+                ui.add_space(8.0);
+                if let Some((ok, message)) = &self.message {
+                    ui.colored_label(if *ok { INK } else { ERROR }, message);
+                }
             });
     }
 }

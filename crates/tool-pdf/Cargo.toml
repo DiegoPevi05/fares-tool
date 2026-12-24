@@ -1,0 +1,21 @@
+[package]
+name = "tool-pdf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fares-core = { workspace = true }
+tool-image = { workspace = true }
+image = { workspace = true }
+lopdf = { version = "0.48", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Data_Pdf",
+    "Foundation",
+    "Graphics_Imaging",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_Com",
+] }

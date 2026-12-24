@@ -11,6 +11,9 @@ path = "src/main.rs"
 fares-core = { workspace = true }
 tool-image = { workspace = true }
 tool-video = { workspace = true }
+tool-pdf = { workspace = true }
+tool-clipboard = { workspace = true }
+tool-code = { workspace = true }
 eframe = { workspace = true }
 rfd = "0.15"
 

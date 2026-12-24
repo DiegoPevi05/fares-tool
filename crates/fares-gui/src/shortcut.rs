@@ -1,4 +1,4 @@
-//! The shortcut that opens the menu: parsing, display, and where it is saved.
+//! The shortcuts that open the menu, one of the keyboard and one of the mouse: parsing, display, and where it is saved.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -46,17 +46,30 @@ impl Shortcut {
         }
     }
 
+}
+
+/// At least one of them is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortcuts {
+    pub key: Option<Shortcut>,
+    pub mouse: Option<Shortcut>,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self { key: Some(Shortcut::default()), mouse: None }
+    }
+}
+
+impl Shortcuts {
     pub fn file() -> Option<PathBuf> {
         let base = std::env::var_os("APPDATA")?;
         Some(PathBuf::from(base).join("fares").join("shortcut.txt"))
     }
 
-    /// The saved shortcut, or the default if there is none or it is invalid.
+    /// The saved shortcuts, or the default if there are none or they are invalid.
     pub fn load() -> Self {
-        Self::file()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_default()
+        Self::file().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Self::default, |s| Self::parse(&s))
     }
 
     pub fn save(self) -> std::io::Result<()> {
@@ -65,6 +78,36 @@ impl Shortcut {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(path, self.to_string())
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut out = Self { key: None, mouse: None };
+        for line in text.lines() {
+            let (name, value) = line.split_once('=').unwrap_or(("", line));
+            match (name.trim(), value.parse::<Shortcut>()) {
+                // Written when there was only one. The keyboard works as well now.
+                ("", Ok(s)) if s.is_mouse() => out = Self { key: Some(Shortcut::default()), mouse: Some(s) },
+                ("" | "keyboard", Ok(s)) if !s.is_mouse() => out.key = Some(s),
+                ("mouse", Ok(s)) if s.is_mouse() => out.mouse = Some(s),
+                _ => {}
+            }
+        }
+        if out.key.is_none() && out.mouse.is_none() {
+            return Self::default();
+        }
+        out
+    }
+}
+
+impl fmt::Display for Shortcuts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (name, s) in [("keyboard", self.key), ("mouse", self.mouse)] {
+            match s {
+                Some(s) => writeln!(f, "{name}={s}")?,
+                None => writeln!(f, "{name}=none")?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -142,6 +185,20 @@ mod tests {
             assert_eq!(parsed.to_string().parse::<Shortcut>().unwrap(), parsed, "{s}");
         }
         assert_eq!(Shortcut::default().to_string(), "Ctrl+Alt+F");
+    }
+
+    #[test]
+    fn one_for_the_keyboard_and_one_for_the_mouse() {
+        let s = |t: &str| t.parse::<Shortcut>().ok();
+        let both = Shortcuts { key: s("Ctrl+Alt+F"), mouse: s("Mouse5") };
+        assert_eq!(Shortcuts::parse("Mouse5"), both, "the file of earlier versions");
+        assert_eq!(Shortcuts::parse("F9"), Shortcuts { key: s("F9"), mouse: None });
+        for t in [both, Shortcuts { key: None, ..both }, Shortcuts { mouse: None, ..both }] {
+            assert_eq!(Shortcuts::parse(&t.to_string()), t);
+        }
+        for t in ["", "keyboard=none\nmouse=none\n", "keyboard=Mouse4", "nonsense"] {
+            assert_eq!(Shortcuts::parse(t), Shortcuts::default(), "{t}");
+        }
     }
 
     #[test]

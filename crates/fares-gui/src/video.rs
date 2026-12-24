@@ -3,7 +3,7 @@
 //! another format.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -19,7 +19,7 @@ use tool_video::{ffmpeg, unused_output, Format, Frame, Info, Player, VideoReader
 use crate::draw::{button, separator};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
 use crate::theme::{self, circle_shadow, shadow, ERROR, INK, LINE, MUTED, SURFACE};
-use crate::window::{self, choose_output, pill, same_file, Toast, BAR, MARGIN};
+use crate::window::{self, choose_output, pill, same_file, Job, Toast, BAR, MARGIN};
 use crate::VideoTool;
 
 /// Height of timeline, controls and button below the picture.
@@ -132,45 +132,6 @@ impl Drop for Source {
     }
 }
 
-// --------------------------------------------------------------------- saving
-
-/// A file being written on its own thread.
-struct Job {
-    result: mpsc::Receiver<Result<PathBuf, String>>,
-    cancel: Arc<AtomicBool>,
-    percent: Arc<AtomicU32>,
-    /// Close the window when it is done.
-    close: bool,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Job {
-    fn start(
-        ctx: &egui::Context,
-        close: bool,
-        work: impl FnOnce(&AtomicBool, &AtomicU32) -> Result<PathBuf, String> + Send + 'static,
-    ) -> Self {
-        let (tx, result) = mpsc::channel();
-        let (cancel, percent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
-        let (c, p, ctx) = (cancel.clone(), percent.clone(), ctx.clone());
-        let thread = std::thread::spawn(move || {
-            let _ = tx.send(work(&c, &p));
-            ctx.request_repaint();
-        });
-        Self { result, cancel, percent, close, thread: Some(thread) }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        // Wait, so no unfinished file is left behind.
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
 // --------------------------------------------------------------------- window
 
 struct Shown {
@@ -275,7 +236,7 @@ impl VideoEditor {
                 Message::Failed(e) => self.error = Some(e),
             }
         }
-        let done = self.job.as_ref().and_then(|j| j.result.try_recv().ok().map(|r| (r, j.close)));
+        let done = self.job.as_ref().and_then(Job::done);
         if let Some((result, close)) = done {
             self.job = None;
             match result {
@@ -678,10 +639,10 @@ impl VideoEditor {
                     ui.add_space(8.0);
                     let text = match (&self.job, self.tool) {
                         (Some(j), VideoTool::Cut) => {
-                            format!("Cutting {}%  ·  Cancel", j.percent.load(Ordering::Relaxed))
+                            format!("Cutting {}%  ·  Cancel", j.percent())
                         }
                         (Some(j), VideoTool::Convert) => {
-                            format!("Converting {}%  ·  Cancel", j.percent.load(Ordering::Relaxed))
+                            format!("Converting {}%  ·  Cancel", j.percent())
                         }
                         (Some(_), VideoTool::Frame) => "Saving…".into(),
                         (None, VideoTool::Cut) => format!("Cut  {}  MP4", time_text(self.end - self.start)),
@@ -699,7 +660,7 @@ impl VideoEditor {
             return;
         }
         match &self.job {
-            Some(j) => j.cancel.store(true, Ordering::Relaxed),
+            Some(j) => j.cancel(),
             None => {
                 if self.can_save(ctx) {
                     let out = self.suggested_output();

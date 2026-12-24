@@ -3,14 +3,22 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ViewportCommand};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tool_image::ImageConverter;
 use tool_video::is_supported_video;
 
+use tool_clipboard::{Content, Entry, Store};
+use tool_code::projects::{List, Project};
+use tool_code::{generate, Place};
+
+use crate::clipboard::{self, Clip, Preview};
 use crate::platform::{self, Event, Overlay};
-use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
+use crate::radial::{Action, Outcome, RadialMenu, Ring, Value, DISC, RECENT};
+use crate::{projects, PdfTool};
 
 /// Leaves room around the ring for its shadow.
 const WINDOW_SIZE: f32 = DISC * 2.0 + 56.0;
@@ -25,6 +33,9 @@ pub fn run(file: Option<PathBuf>, open: bool) -> eframe::Result<()> {
             spawn(&["--settings".as_ref()]);
         }
         return Ok(());
+    }
+    if file.is_none() {
+        clipboard::remember();
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -48,12 +59,26 @@ pub fn run(file: Option<PathBuf>, open: bool) -> eframe::Result<()> {
 struct Launcher {
     overlay: Overlay,
     menu: Option<RadialMenu>,
-    selection: Option<PathBuf>,
+    selection: Vec<PathBuf>,
     /// Set when started for one file (Explorer's right-click menu).
     one_shot: Option<PathBuf>,
     /// Take a screenshot as soon as the menu is gone from the screen.
-    screenshot: bool,
+    /// ... with this argument.
+    screenshot: Option<&'static str>,
+    /// The last things copied, newest first
+    clips: Vec<(Entry, Clip)>,
+    new_clips: (mpsc::Sender<NewClips>, mpsc::Receiver<NewClips>),
+    /// The projects used last
+    projects: Vec<Project>,
+    /// When projects were last looked for
+    looked: Option<Instant>,
 }
+
+/// Looking for projects again before this would rarely find anything.
+const LOOK_AGAIN: Duration = Duration::from_secs(600);
+
+/// The list as it is now. Previews only for entries that were not known.
+type NewClips = Vec<(Entry, Option<Preview>)>;
 
 impl Launcher {
     fn new(cc: &eframe::CreationContext<'_>, one_shot: Option<PathBuf>, open: bool) -> Result<Self, String> {
@@ -62,7 +87,21 @@ impl Launcher {
             other => return Err(format!("unexpected window handle {other:?}")),
         };
         let overlay = Overlay::start(cc.egui_ctx.clone(), hwnd, WINDOW_SIZE, one_shot.is_none(), open);
-        Ok(Self { overlay, menu: None, selection: None, one_shot, screenshot: false })
+        let mut launcher = Self {
+            overlay,
+            menu: None,
+            selection: vec![],
+            one_shot,
+            screenshot: None,
+            clips: vec![],
+            new_clips: mpsc::channel(),
+            projects: vec![],
+            looked: None,
+        };
+        if launcher.one_shot.is_none() {
+            launcher.load_projects();
+        }
+        Ok(launcher)
     }
 
     fn run_action(&mut self, ctx: &egui::Context, action: Action) {
@@ -81,14 +120,101 @@ impl Launcher {
                 }
                 spawn(&args);
             }
-            Action::Screenshot => self.screenshot = true,
+            Action::Pdf(tool) => {
+                let mut args = vec!["--pdf".as_ref(), tool.id().as_ref()];
+                // Images can be put into a PDF.
+                let merge = tool == PdfTool::Merge;
+                let fits = |f: &&PathBuf| tool_pdf::is_pdf(f) || merge && tool_pdf::is_supported(f);
+                let files = self.one_shot.iter().chain(&self.selection).filter(fits);
+                args.extend(files.take(if merge { 100 } else { 1 }).map(|f| f.as_os_str()));
+                spawn(&args);
+            }
+            Action::Clip(n) => {
+                if let Some(&(entry, _)) = self.clips.get(n) {
+                    std::thread::spawn(move || Store::of_user().map(|s| clipboard::copy(&s, &entry)));
+                }
+            }
+            Action::Clipboard => spawn(&["--clipboard".as_ref()]),
+            Action::Screenshot => self.screenshot = Some("--screenshot"),
+            Action::Color => self.screenshot = Some("--color"),
+            Action::Projects => spawn(&["--projects".as_ref()]),
+            Action::Ports => spawn(&["--ports".as_ref()]),
+            Action::Project(n, app) => {
+                let Some(project) = self.projects.get(n).cloned() else { return };
+                std::thread::spawn(move || {
+                    let Some(list) = List::of_user() else { return };
+                    if let Err(e) = projects::open(&list, &project, app) {
+                        rfd::MessageDialog::new().set_title("Fares").set_description(e).show();
+                    }
+                });
+            }
+            Action::Generate(value) => {
+                std::thread::spawn(move || match value {
+                    Value::Uuid => tool_clipboard::write(&Content::Text(generate::uuid())),
+                    Value::Password => tool_clipboard::write_private(generate::password()),
+                    Value::UnixTime => tool_clipboard::write(&Content::Text(generate::unix_time())),
+                    Value::Date => tool_clipboard::write(&Content::Text(generate::date())),
+                });
+            }
             Action::Shortcut => spawn(&["--settings".as_ref()]),
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
     }
 
+    /// Read what was copied last. Takes a moment with large images.
+    fn load_clips(&self, ctx: &egui::Context) {
+        let known: Vec<u64> = self.clips.iter().map(|c| c.0.id).collect();
+        let (tx, ctx) = (self.new_clips.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let Ok(store) = Store::of_user() else { return };
+            let mut last = store.list();
+            last.sort_by_key(|e| std::cmp::Reverse(e.id));
+            last.truncate(RECENT);
+            let load = |e: Entry| {
+                let preview = if known.contains(&e.id) { None } else { clipboard::preview(&store, &e, [160, 120]) };
+                (e, preview)
+            };
+            let _ = tx.send(last.into_iter().map(load).collect());
+            ctx.request_repaint();
+        });
+    }
+
+    /// Read the projects, and look for new ones now and then, for the next time.
+    /// Does not start WSL.
+    fn load_projects(&mut self) {
+        let Some(list) = List::of_user() else { return };
+        self.projects = list.load().into_iter().take(RECENT).map(|k| k.project).collect();
+        if self.looked.is_none_or(|t| t.elapsed() > LOOK_AGAIN) {
+            self.looked = Some(Instant::now());
+            std::thread::spawn(move || tool_code::projects::refresh(&list, true));
+        }
+        if let Some(menu) = &mut self.menu {
+            let side = |p: &Project| if p.place == Place::Windows { "Windows" } else { "WSL" }.to_owned();
+            menu.projects = self.projects.iter().map(|p| [p.name().to_owned(), side(p)]).collect();
+        }
+    }
+
+    fn receive_clips(&mut self, ctx: &egui::Context) {
+        while let Ok(new) = self.new_clips.1.try_recv() {
+            let old = std::mem::take(&mut self.clips);
+            self.clips = new
+                .into_iter()
+                .filter_map(|(e, preview)| {
+                    let clip = match preview {
+                        Some(p) => Clip::new(ctx, p),
+                        None => old.iter().find(|o| o.0.id == e.id)?.1.clone(),
+                    };
+                    Some((e, clip))
+                })
+                .collect();
+            if let Some(menu) = &mut self.menu {
+                menu.clips = self.clips.iter().map(|c| c.1.clone()).collect();
+            }
+        }
+    }
+
     fn file(&self) -> Option<&Path> {
-        self.one_shot.as_deref().or(self.selection.as_deref())
+        self.one_shot.as_deref().or(self.selection.first().map(PathBuf::as_path))
     }
 }
 
@@ -103,21 +229,26 @@ impl eframe::App for Launcher {
             match event {
                 Event::Opened => {
                     self.overlay.reset_clicks();
-                    self.selection = None;
+                    self.selection.clear();
                     let root = match &self.one_shot {
                         Some(file) if is_supported_video(file) => Ring::Video,
+                        Some(file) if tool_pdf::is_pdf(file) => Ring::Pdf,
                         Some(_) => Ring::Edit,
                         None => Ring::Main,
                     };
                     self.menu = Some(RadialMenu::new(root, now));
+                    if self.one_shot.is_none() {
+                        self.load_clips(ctx);
+                        self.load_projects();
+                    }
                 }
                 Event::CloseRequested => {
                     if let Some(menu) = &mut self.menu {
                         menu.close(now);
                     }
                 }
-                Event::Selection(path) => {
-                    self.selection = path;
+                Event::Selection(files) => {
+                    self.selection = files;
                 }
                 Event::ShortcutTaken => {
                     spawn(&["--settings".as_ref(), "--taken".as_ref()]);
@@ -125,6 +256,7 @@ impl eframe::App for Launcher {
             }
         }
 
+        self.receive_clips(ctx);
         let Some(menu) = &mut self.menu else { return };
 
         if menu.is_closed(now) {
@@ -132,8 +264,8 @@ impl eframe::App for Launcher {
             // flashes the next time the window is shown.
             self.menu = None;
             self.overlay.hide();
-            if std::mem::take(&mut self.screenshot) {
-                spawn(&["--screenshot".as_ref()]);
+            if let Some(what) = self.screenshot.take() {
+                spawn(&[what.as_ref()]);
             }
             if self.one_shot.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

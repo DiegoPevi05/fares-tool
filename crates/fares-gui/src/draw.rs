@@ -436,7 +436,7 @@ fn shape_icon(p: &Painter, c: Pos2, shape: MarkShape, ink: Color32) {
     }
 }
 
-fn undo_icon(p: &Painter, c: Pos2, ink: Color32) {
+pub fn undo_icon(p: &Painter, c: Pos2, ink: Color32) {
     let st = Stroke::new(1.8_f32, ink);
     let mut line = vec![c + vec2(-7.0, -3.0), c + vec2(2.0, -3.0)];
     line.extend((0..=8).map(|i| {
@@ -448,7 +448,7 @@ fn undo_icon(p: &Painter, c: Pos2, ink: Color32) {
     p.add(Shape::line(vec![c + vec2(-3.5, -7.0), c + vec2(-7.5, -3.0), c + vec2(-3.5, 1.0)], st));
 }
 
-fn trash_icon(p: &Painter, c: Pos2, ink: Color32) {
+pub fn trash_icon(p: &Painter, c: Pos2, ink: Color32) {
     let st = Stroke::new(1.6_f32, ink);
     let at = |x: f32, y: f32| pos2(c.x + x, c.y + y);
     p.line_segment([at(-7.0, -4.5), at(7.0, -4.5)], st);

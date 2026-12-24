@@ -7,6 +7,9 @@ Suite of small tools with a shared core, CLI, and radial "Sunflower" GUI.
 - `crates/fares-core` – shared `Tool` trait + `ToolError`
 - `crates/tool-image` – image converter, resizer, and cropper (`ImageConverter`), pure logic
 - `crates/tool-video` – reads single frames and cuts videos with the decoders built into Windows, or FFmpeg if it is installed
+- `crates/tool-clipboard` – clipboard history
+- `crates/tool-code` – projects, ports in use, and generated values, in Windows and WSL
+- `crates/tool-pdf` – writes new PDFs from chosen pages of PDFs and images; pages are drawn with the PDF reader of Windows
 - `crates/fares-cli`  – CLI binary `fares` (one subcommand per tool)
 - `crates/fares-gui`  – `eframe`/`egui` GUI with the radial **FARES** sunflower menu
 
@@ -21,13 +24,19 @@ cargo build --release -p fares-gui
 
 The menu opens once, then Fares waits in the background:
 
-- **Ctrl+Alt+F** opens the menu around the mouse, in any program. Press it again, press Esc, or click elsewhere to close it.
+- **Ctrl+Alt+F**, or a mouse button of your choice, opens the menu around the mouse, in any program. Press it again, press Esc, or click elsewhere to close it.
 - **Hover or click** a category (Image) to open its options. Hover or click the center to go back.
 - **Click** a tool to use it. Crop, Resize, Convert and Draw open the image selected in Explorer, or ask for a file.
 - **Image > Screenshot** freezes the screen: drag an area, or click for the whole monitor. It opens in the editor, ready to draw on. Nothing is kept until you save it (by default in Pictures\Screenshots).
+- **Image > Color** shows the pixels around the mouse. Click copies the color as HEX, Shift+click as RGB.
 - **Video > Cut** keeps the part between two handles and saves it as MP4. **Video > Frame** saves the picture being shown. **Video > Convert** writes MP4, MOV, MKV, WebM, AVI, WMV, GIF, MP3 or WAV.
+- **PDF > Pages** moves, turns and removes pages. **Merge** joins the PDFs and images selected in Explorer. **Split** saves chosen pages as one PDF or one per page. **To images** writes PNG or JPG.
+- **Clipboard** shows the last 5 texts and images that were copied. Click one to copy it again. **See more** opens the whole history.
+- **Code > Projects** shows the 5 most recent git repositories of Windows and WSL. Choose one, then open it in a terminal with Neovim, Claude Code or Antigravity (`agy`), or open a plain terminal, its folder or its GitHub page. **See more** lists all, with search.
+- **Code > Ports** shows which program uses which port, in Windows and WSL, and stops it after a second click.
+- **Code > Generate** copies a new UUID, a password, the Unix time or the date (ISO 8601, UTC).
 - **Settings** is the center of the main menu.
-- **Settings > Shortcut** changes the shortcut to another key combination or a mouse button (middle or side buttons). It is saved in `%APPDATA%\fares\shortcut.txt`.
+- **Settings > Shortcut** sets one key combination and one mouse button (middle or side buttons); both work. They are saved in `%APPDATA%\fares\shortcut.txt`.
 - **Settings > Quit** stops Fares.
 
 Other ways to start it:
@@ -36,9 +45,14 @@ Other ways to start it:
 fares-gui.exe photo.png               # image menu for one file
 fares-gui.exe --tool crop photo.png   # straight to the editor
 fares-gui.exe --video cut clip.mp4    # or: --video frame, --video convert
+fares-gui.exe --pdf merge a.pdf b.pdf # or: --pdf pages, --pdf split, --pdf images
+fares-gui.exe --clipboard             # everything copied lately
 fares-gui.exe --screenshot            # choose an area of the screen
+fares-gui.exe --color                 # copy the color of a pixel
+fares-gui.exe --projects              # all projects
+fares-gui.exe --ports                 # ports in use
 fares-gui.exe --background            # wait for the shortcut, without opening the menu now
-fares-gui.exe --settings              # choose the shortcut
+fares-gui.exe --settings              # choose the shortcuts
 ```
 
 The editor shows only the image and is used with the mouse:
@@ -58,6 +72,29 @@ The video window works the same way (bottom button, Enter, right-click, Esc), an
 - **Convert** takes the whole video, or the part between the handles. GIFs are at most 640 pixels and 15 frames per second. It needs FFmpeg (see below).
 - When cutting, MP4 and MOV files keep their format; MKV and others are encoded again.
 - Videos Windows cannot read (Apple ProRes, H.264 4:2:2 and others) need FFmpeg: `winget install Gyan.FFmpeg.Essentials`. Fares finds it by itself and saves those cuts as H.264 MP4.
+
+The PDF window shows the pages as small pictures:
+
+- **Click** selects, with Shift everything in between, Ctrl+A everything. **Double-click** shows a page large; Left/Right go on from there.
+- **Drag** pages (or files, in Merge) to another place. Selected ones move together. **Del** removes, **Ctrl+Z** undoes.
+- **Drop** more PDFs or images on the window, or use **+**, to add them.
+- Text stays text and pictures keep their quality. Removed pages are not hidden inside the new file. Bookmarks, links and form fields of the remaining pages are kept; digital signatures are no longer valid.
+- PDFs protected against changes only work with **To images**. PDFs that need a password cannot be opened yet.
+
+The clipboard history:
+
+- Keeps the last 50 texts and images for up to 7 days, while Fares is running. **Pinned** ones stay until they are removed.
+- Is stored in `%LOCALAPPDATA%\fares\clipboard`, encrypted for your Windows user. Nothing leaves the computer.
+- Leaves out what password managers mark as private. Text loses its formatting (bold, colors); copied files are not kept.
+- **Click** or Enter copies and closes, **Del** removes, **Esc** closes.
+
+Projects and ports:
+
+- Repositories are looked for in your user folder of Windows and your home in WSL, up to 5 folders deep and without hidden ones. **Add folder…** adds any other. The list is in `%LOCALAPPDATA%\fares\projects.txt`.
+- The programs start in Windows Terminal, in the place where the project is, so they have to be installed there. The terminal stays open when they end.
+- The ring only looks in WSL if it is already running. The window of all projects starts it.
+- In WSL, **Stop** asks the program to end. If it does not, the button changes to **Force**. In Windows it always ends at once, so unsaved work in it is lost. Programs of the system and of other users cannot be stopped.
+- Generated passwords have 20 characters and are kept out of the clipboard history.
 
 On Linux only the image editor is available.
 

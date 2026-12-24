@@ -39,7 +39,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::shortcut::{Button, Shortcut};
+use crate::shortcut::{Button, Shortcut, Shortcuts};
 
 const HOTKEY_MENU: i32 = 1;
 const HOTKEY_ESCAPE: i32 = 2;
@@ -55,7 +55,7 @@ pub enum Event {
     /// Shortcut pressed again, or Escape.
     CloseRequested,
     /// File selected in the Explorer window the user was in, if any.
-    Selection(Option<PathBuf>),
+    Selection(Vec<PathBuf>),
     /// Another program already owns the shortcut.
     ShortcutTaken,
 }
@@ -145,11 +145,11 @@ impl Listener {
     }
 
     fn run(self, resident: bool, show: bool) {
-        let mut active: Option<Shortcut> = None;
+        let mut active: Option<Shortcuts> = None;
         let mut hook: Option<HHOOK> = None;
         unsafe {
             if resident {
-                self.install(Shortcut::load(), &mut active, &mut hook);
+                self.install(Shortcuts::load(), &mut active, &mut hook);
                 // Picks up changes saved by the settings window.
                 SetTimer(None, 0, 1000, None);
             }
@@ -172,7 +172,7 @@ impl Listener {
                         let _ = UnregisterHotKey(None, HOTKEY_ESCAPE);
                     }
                     (WM_TIMER, _) => {
-                        let wanted = Shortcut::load();
+                        let wanted = Shortcuts::load();
                         if active != Some(wanted) {
                             self.install(wanted, &mut active, &mut hook);
                         }
@@ -185,8 +185,8 @@ impl Listener {
 
     unsafe fn install(
         &self,
-        shortcut: Shortcut,
-        active: &mut Option<Shortcut>,
+        wanted: Shortcuts,
+        active: &mut Option<Shortcuts>,
         hook: &mut Option<HHOOK>,
     ) {
         let _ = UnregisterHotKey(None, HOTKEY_MENU);
@@ -194,16 +194,14 @@ impl Listener {
             let _ = UnhookWindowsHookEx(h);
         }
         MOUSE_SHORTCUT.set(None);
-        *active = Some(shortcut);
+        *active = Some(wanted);
+        let key = wanted.key.is_none_or(|s| register(HOTKEY_MENU, s).is_ok());
         // The hook sees every mouse event, so it only exists when needed.
-        let ok = if shortcut.is_mouse() {
-            MOUSE_SHORTCUT.set(Some(shortcut));
+        if wanted.mouse.is_some() {
+            MOUSE_SHORTCUT.set(wanted.mouse);
             *hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0).ok();
-            hook.is_some()
-        } else {
-            register(HOTKEY_MENU, shortcut).is_ok()
-        };
-        if !ok {
+        }
+        if !key || wanted.mouse.is_some() && hook.is_none() {
             self.send(Event::ShortcutTaken);
         }
     }
@@ -344,6 +342,14 @@ impl Capture {
         [self.area[2] as usize, self.area[3] as usize]
     }
 
+    /// Red, green and blue. None outside of the picture.
+    pub fn color(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+        let [w, h] = [self.area[2], self.area[3]];
+        let inside = (0..w).contains(&x) && (0..h).contains(&y);
+        let at = inside.then(|| (y as usize * w as usize + x as usize) * 4)?;
+        self.rgba[at..at + 3].try_into().ok()
+    }
+
     /// Pixels of x, y, width, height, which must be inside the picture.
     pub fn cut(&self, [x, y, w, h]: [usize; 4]) -> Vec<u8> {
         let row = self.size()[0];
@@ -436,17 +442,24 @@ pub fn allow_foreground(pid: u32) {
     }
 }
 
-/// First file selected in the given Explorer window (or the desktop).
-fn explorer_selection(foreground: isize) -> Option<PathBuf> {
+/// The same for whatever program opens next, such as the terminal.
+pub fn allow_foreground_any() {
+    allow_foreground(ASFW_ANY);
+}
+
+/// Files selected in the given Explorer window (or the desktop).
+fn explorer_selection(foreground: isize) -> Vec<PathBuf> {
     unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
-        let path = selection_in(HWND(foreground as *mut _));
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return vec![];
+        }
+        let files = selection_in(HWND(foreground as *mut _));
         CoUninitialize();
-        path
+        files.unwrap_or_default()
     }
 }
 
-unsafe fn selection_in(foreground: HWND) -> Option<PathBuf> {
+unsafe fn selection_in(foreground: HWND) -> Option<Vec<PathBuf>> {
     let mut class = [0u16; 64];
     let len = GetClassNameW(foreground, &mut class) as usize;
     let class = String::from_utf16_lossy(&class[..len]);
@@ -460,7 +473,7 @@ unsafe fn selection_in(foreground: HWND) -> Option<PathBuf> {
                 let hwnd = browser.GetWindow().ok()?;
                 let active = tab.map_or(true, |t| t == hwnd);
                 if active && GetAncestor(hwnd, GA_ROOT) == foreground {
-                    selected_file(&browser)
+                    selected_files(&browser)
                 } else {
                     None
                 }
@@ -471,7 +484,7 @@ unsafe fn selection_in(foreground: HWND) -> Option<PathBuf> {
             let desktop = windows
                 .FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
                 .ok()?;
-            selected_file(&browser_of(&desktop)?)
+            selected_files(&browser_of(&desktop)?)
         }
         _ => None,
     }
@@ -482,13 +495,17 @@ unsafe fn browser_of(window: &IDispatch) -> Option<IShellBrowser> {
     provider.QueryService(&SID_STopLevelBrowser).ok()
 }
 
-unsafe fn selected_file(browser: &IShellBrowser) -> Option<PathBuf> {
+unsafe fn selected_files(browser: &IShellBrowser) -> Option<Vec<PathBuf>> {
     let view: IFolderView2 = browser.QueryActiveShellView().ok()?.cast().ok()?;
-    let item = view.GetSelection(false).ok()?.GetItemAt(0).ok()?;
-    let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-    let path = name.to_string().ok();
-    CoTaskMemFree(Some(name.0 as *const _));
-    path.map(PathBuf::from).filter(|p| p.is_file())
+    let items = view.GetSelection(false).ok()?;
+    // More would not fit on the command line of the editor.
+    let file = |i| {
+        let name = items.GetItemAt(i).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        path.map(PathBuf::from).filter(|p| p.is_file())
+    };
+    Some((0..items.GetCount().ok()?.min(100)).filter_map(file).collect())
 }
 
 #[cfg(test)]
@@ -504,7 +521,7 @@ mod tests {
         let mut found = false;
         let mut after = HWND::default();
         while let Ok(h) = unsafe { FindWindowExW(None, after, w!("CabinetWClass"), None) } {
-            found |= explorer_selection(h.0 as isize).as_ref() == Some(&expected);
+            found |= explorer_selection(h.0 as isize).contains(&expected);
             after = h;
         }
         assert!(found);

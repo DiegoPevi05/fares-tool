@@ -1,5 +1,6 @@
 //! Screenshot: freezes all monitors, lets the user drag an area (or click for
-//! a whole monitor), and opens the result in the editor.
+//! a whole monitor), and opens the result in the editor. Also the color picker,
+//! which freezes them the same way.
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Key, Painter, PointerButton,
@@ -10,15 +11,16 @@ use tool_image::ImageConverter;
 
 use crate::launcher::spawn;
 use crate::platform::{self, Capture};
-use crate::theme::INK;
+use crate::theme::{shadow, INK, LINE, MUTED};
 
 /// Shorter drags count as a click. In pixels.
 const MIN_DRAG: f32 = 6.0;
 
-pub fn run() -> eframe::Result<()> {
+/// With `color`, copy the color of one pixel instead.
+pub fn run(color: bool) -> eframe::Result<()> {
     // Before any window of ours exists, so none is in the picture.
     let Some(capture) = platform::capture_screens() else {
-        report("Could not take the screenshot.");
+        report("Could not take a picture of the screen.");
         return Ok(());
     };
     let options = eframe::NativeOptions {
@@ -40,7 +42,7 @@ pub fn run() -> eframe::Result<()> {
             };
             platform::cover(hwnd, capture.area);
             let tiles = tiles(&cc.egui_ctx, &capture);
-            Ok(Box::new(Picker { capture, hwnd, tiles, from: None, done: false }))
+            Ok(Box::new(Picker { capture, hwnd, tiles, color, from: None, done: false }))
         }),
     )
 }
@@ -70,6 +72,7 @@ struct Picker {
     capture: Capture,
     hwnd: isize,
     tiles: Vec<(TextureHandle, Rect)>,
+    color: bool,
     /// Where dragging started, in pixels.
     from: Option<Pos2>,
     done: bool,
@@ -88,6 +91,19 @@ impl eframe::App for Picker {
         if cancel {
             self.done = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if self.color {
+            let frame = egui::Frame::none();
+            let chosen = egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.pick_color(ui)).inner;
+            if let Some(text) = chosen {
+                self.done = true;
+                platform::move_away(self.hwnd);
+                if let Err(e) = tool_clipboard::write(&tool_clipboard::Content::Text(text)) {
+                    report(&e.to_string());
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
             return;
         }
         let chosen = egui::CentralPanel::default()
@@ -167,6 +183,31 @@ impl Picker {
         (area[2] > 0 && area[3] > 0).then_some(area)
     }
 
+    /// The color as text, once clicked.
+    fn pick_color(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let scale = ui.ctx().pixels_per_point();
+        ui.allocate_rect(ui.max_rect(), Sense::click()).on_hover_cursor(CursorIcon::Crosshair);
+        let p = ui.painter();
+        for (texture, r) in &self.tiles {
+            p.image(texture.id(), *r / scale, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        let (at, pressed, released, shift) = ui.input(|i| {
+            (i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.primary_released(), i.modifiers.shift)
+        });
+        let at = at?;
+        let pixel = [(at.x * scale).floor() as i32, (at.y * scale).floor() as i32];
+        let color = self.capture.color(pixel[0], pixel[1])?;
+        let monitor = platform::monitor_at_cursor().map_or(ui.max_rect(), |[l, t, r, b]| {
+            let [x, y, ..] = self.capture.area;
+            Rect::from_min_max(pos2((l - x) as f32, (t - y) as f32), pos2((r - x) as f32, (b - y) as f32)) / scale
+        });
+        magnifier(p, at, monitor, pixel, color, |x, y| self.capture.color(x, y));
+        if pressed {
+            self.from = Some(at);
+        }
+        (released && self.from.take().is_some()).then(|| if shift { rgb(color) } else { hex(color) })
+    }
+
     fn open(&self, area: [usize; 4]) {
         let dir = std::env::temp_dir().join("fares");
         let file = dir.join(format!("screenshot_{}.png", platform::timestamp()));
@@ -179,6 +220,50 @@ impl Picker {
             Err(e) => report(&format!("Could not save the screenshot: {e}")),
         }
     }
+}
+
+fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+fn rgb([r, g, b]: [u8; 3]) -> String {
+    format!("rgb({r}, {g}, {b})")
+}
+
+/// Pixels to each side of the middle one, and how large they are drawn.
+const AROUND: i32 = 7;
+const CELL: f32 = 10.0;
+
+/// The pixels around the mouse, large, with the color below. Next to the mouse,
+/// on the side where there is room.
+fn magnifier(p: &Painter, at: Pos2, monitor: Rect, [x, y]: [i32; 2], color: [u8; 3], pixel: impl Fn(i32, i32) -> Option<[u8; 3]>) {
+    let side = (2 * AROUND + 1) as f32 * CELL;
+    let size = vec2(side + 16.0, side + 78.0);
+    let place = |at: f32, size: f32, end: f32| if at + 24.0 + size < end { at + 24.0 } else { at - 24.0 - size };
+    let r = Rect::from_min_size(pos2(place(at.x, size.x, monitor.max.x), place(at.y, size.y, monitor.max.y)), size);
+    p.add(shadow(18.0, 0.45).as_shape(r, 12.0));
+    p.rect_filled(r, 12.0, Color32::WHITE);
+    let paint = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let view = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(side, side));
+    p.rect_filled(view, 0.0, Color32::from_gray(235));
+    let cell = |i: i32, j: i32| {
+        Rect::from_min_size(view.min + vec2((i + AROUND) as f32, (j + AROUND) as f32) * CELL, vec2(CELL, CELL))
+    };
+    for j in -AROUND..=AROUND {
+        for i in -AROUND..=AROUND {
+            if let Some(c) = pixel(x + i, y + j) {
+                p.rect_filled(cell(i, j), 0.0, paint(c));
+            }
+        }
+    }
+    p.rect_stroke(cell(0, 0).expand(1.0), 0.0, Stroke::new(1.0_f32, Color32::WHITE));
+    p.rect_stroke(cell(0, 0).expand(2.0), 0.0, Stroke::new(1.0_f32, INK));
+    let sample = Rect::from_min_size(view.left_bottom() + vec2(0.0, 9.0), vec2(34.0, 34.0));
+    p.rect(sample, 6.0, paint(color), Stroke::new(1.0_f32, LINE));
+    p.text(sample.right_top() + vec2(9.0, 0.0), Align2::LEFT_TOP, hex(color), FontId::proportional(16.0), INK);
+    p.text(sample.right_bottom() + vec2(9.0, 0.0), Align2::LEFT_BOTTOM, rgb(color), FontId::proportional(12.0), MUTED);
+    let hint = "Click HEX  ·  Shift RGB";
+    p.text(r.center_bottom() - vec2(0.0, 7.0), Align2::CENTER_BOTTOM, hint, FontId::proportional(11.5), MUTED);
 }
 
 /// `outer` without `hole`.
@@ -198,4 +283,15 @@ fn note(p: &Painter, at: Pos2, align: Align2, text: &str) {
     let r = align.anchor_size(at, text.size() + pad * 2.0);
     p.rect_filled(r, 8.0, Color32::WHITE);
     p.galley(r.min + pad, text, INK);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_colors() {
+        assert_eq!(hex([255, 8, 0]), "#FF0800");
+        assert_eq!(rgb([255, 8, 0]), "rgb(255, 8, 0)");
+    }
 }

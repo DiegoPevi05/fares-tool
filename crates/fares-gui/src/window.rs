@@ -1,7 +1,10 @@
-//! Parts shared by the image and video windows: the frame with its three
+//! Parts shared by the image, video and PDF windows: the frame with its three
 //! buttons, messages, the save button and the "Save as" window.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -52,6 +55,11 @@ impl Toast {
         self.0 = Some((ok, text.into(), ctx.input(|i| i.time)));
     }
 
+    #[cfg(test)]
+    pub fn is_shown(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// With `busy` it goes away now.
     pub fn show(&mut self, ctx: &egui::Context, busy: bool) {
         let Some((ok, text, since)) = &self.0 else { return };
@@ -72,6 +80,21 @@ impl Toast {
             });
         ctx.request_repaint_after(Duration::from_secs_f64(left));
     }
+}
+
+/// A search field that always has the keyboard.
+pub fn search(ui: &mut Ui, area: Rect, text: &mut String, hint: &str) {
+    let r = Rect::from_center_size(area.center(), vec2(area.width() - 2.0 * MARGIN, 34.0));
+    ui.painter().rect_filled(r, 9.0, Color32::from_gray(244));
+    let edit = egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .frame(false)
+        .font(egui::FontId::proportional(15.0))
+        .text_color(INK)
+        .vertical_align(egui::Align::Center)
+        .lock_focus(true)
+        .margin(vec2(0.0, 0.0));
+    ui.put(r.shrink2(vec2(12.0, 4.0)), edit).request_focus();
 }
 
 /// The main button: round ends and a shadow. True when clicked.
@@ -108,6 +131,14 @@ pub fn choose_output(
         dialog = dialog.add_filter(*name, &[extension]);
     }
     dialog.save_file()
+}
+
+pub fn choose_folder(window: &eframe::Frame, suggestion: &Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_parent(window).set_title("Folder for the new files");
+    if let Some(dir) = suggestion.parent() {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_folder()
 }
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -194,4 +225,56 @@ fn window_edge(ctx: &egui::Context, window: Rect) -> Option<ResizeDirection> {
         (_, _, _, true) => ResizeDirection::East,
         _ => return None,
     })
+}
+
+// --------------------------------------------------------------------- saving
+
+/// A file being written on its own thread.
+pub struct Job {
+    result: mpsc::Receiver<Result<PathBuf, String>>,
+    cancel: Arc<AtomicBool>,
+    percent: Arc<AtomicU32>,
+    /// Close the window when it is done.
+    close: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Job {
+    pub fn start(
+        ctx: &egui::Context,
+        close: bool,
+        work: impl FnOnce(&AtomicBool, &AtomicU32) -> Result<PathBuf, String> + Send + 'static,
+    ) -> Self {
+        let (tx, result) = mpsc::channel();
+        let (cancel, percent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+        let (c, p, ctx) = (cancel.clone(), percent.clone(), ctx.clone());
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(work(&c, &p));
+            ctx.request_repaint();
+        });
+        Self { result, cancel, percent, close, thread: Some(thread) }
+    }
+
+    /// The file written or what went wrong, and whether to close the window.
+    pub fn done(&self) -> Option<(Result<PathBuf, String>, bool)> {
+        self.result.try_recv().ok().map(|r| (r, self.close))
+    }
+
+    pub fn percent(&self) -> u32 {
+        self.percent.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Wait, so no unfinished file is left behind.
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }

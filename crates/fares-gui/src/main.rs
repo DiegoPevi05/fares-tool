@@ -3,18 +3,31 @@
 //!   fares-gui FILE                  show the image tools for FILE once
 //!   fares-gui --tool crop [FILE]    open the editor (asks for a file if none is given)
 //!   fares-gui --video cut [FILE]    cut a video; also "frame" to save a picture, or "convert"
+//!   fares-gui --pdf pages [FILES]   arrange pages; also "merge", "split" and "images"
+//!   fares-gui --clipboard           everything that was copied lately
 //!   fares-gui --screenshot          choose an area of the screen and open it in the editor
+//!   fares-gui --color               copy the color of a pixel
+//!   fares-gui --projects            repositories in Windows and WSL, and how to open them
+//!   fares-gui --ports               which program uses which port
 //!   fares-gui --background          like no arguments, without opening the menu now
-//!   fares-gui --settings            choose the shortcut
+//!   fares-gui --settings            choose the shortcuts
 //!
 //! The menu and the shortcut need Windows; elsewhere only the editor is available.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod clipboard;
 mod draw;
 mod editor;
 mod geometry;
 #[cfg(windows)]
 mod launcher;
+#[cfg(windows)]
+mod pdf;
+#[cfg(windows)]
+mod ports;
+#[cfg(windows)]
+mod projects;
 #[cfg(windows)]
 mod platform;
 mod radial;
@@ -73,6 +86,26 @@ impl VideoTool {
     }
 }
 
+/// PDF tools reachable from the menu and from `--pdf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfTool {
+    Pages,
+    Merge,
+    Split,
+    Images,
+}
+
+impl PdfTool {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Pages => "pages",
+            Self::Merge => "merge",
+            Self::Split => "split",
+            Self::Images => "images",
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let first = args.first().and_then(|a| a.to_str());
@@ -107,8 +140,33 @@ fn main() -> eframe::Result<()> {
                 None => Ok(()), // cancelled
             };
         }
+        if first == Some("--pdf") {
+            let id = args.get(1).and_then(|a| a.to_str());
+            let all = [PdfTool::Pages, PdfTool::Merge, PdfTool::Split, PdfTool::Images];
+            let Some(tool) = all.into_iter().find(|t| Some(t.id()) == id) else {
+                eprintln!("usage: fares-gui --pdf pages|merge|split|images [FILES]");
+                std::process::exit(2);
+            };
+            let mut files: Vec<_> = args.iter().skip(2).map(PathBuf::from).collect();
+            if files.is_empty() {
+                files = pick_pdfs(tool == PdfTool::Merge);
+            }
+            return if files.is_empty() { Ok(()) } else { pdf::run(files, tool) };
+        }
+        if first == Some("--clipboard") {
+            return clipboard::run();
+        }
         if first == Some("--screenshot") {
-            return screenshot::run();
+            return screenshot::run(false);
+        }
+        if first == Some("--color") {
+            return screenshot::run(true);
+        }
+        if first == Some("--projects") {
+            return projects::run();
+        }
+        if first == Some("--ports") {
+            return ports::run();
         }
         if first == Some("--background") {
             return launcher::run(None, false);
@@ -126,4 +184,18 @@ fn pick(what: &str, extensions: &[&str]) -> Option<PathBuf> {
         .set_title(format!("Choose a file ({what})"))
         .add_filter(what, extensions)
         .pick_file()
+}
+
+/// PDFs, and with `several` also images to put into a PDF. Empty = cancelled.
+#[cfg(windows)]
+fn pick_pdfs(several: bool) -> Vec<PathBuf> {
+    if !several {
+        return pick("PDF", &["pdf"]).into_iter().collect();
+    }
+    let extensions = [&["pdf"][..], &IMAGES].concat();
+    rfd::FileDialog::new()
+        .set_title("Choose PDFs or images (several with Ctrl)")
+        .add_filter("PDFs and images", &extensions)
+        .pick_files()
+        .unwrap_or_default()
 }
