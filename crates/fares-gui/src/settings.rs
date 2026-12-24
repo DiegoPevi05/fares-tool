@@ -1,16 +1,21 @@
-//! Small window to choose the shortcuts that open the menu.
+//! Small window to choose the shortcuts that open the menu and that go back.
 
-use eframe::egui::{self, Event, Key, PointerButton, RichText};
+use eframe::egui::{self, Event, Key, PointerButton, RichText, ViewportCommand};
 
 use crate::platform;
 use crate::shortcut::{Button, Shortcut, Shortcuts};
 use crate::theme::{self, ERROR, INK, MUTED, SURFACE};
 
-pub fn run(taken: bool) -> eframe::Result<()> {
+const TITLE: &str = "Fares - Shortcut";
+/// Title while waiting for a shortcut. Tells the launcher to leave the buttons to this window.
+pub const RECORDING: &str = "Fares - Recording";
+
+/// `taken`: the key to open (false) or go back (true) belongs to another program.
+pub fn run(taken: Option<bool>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Fares - Shortcut")
-            .with_inner_size([460.0, 270.0])
+            .with_title(TITLE)
+            .with_inner_size([460.0, 430.0])
             .with_resizable(false),
         centered: true,
         ..Default::default()
@@ -22,32 +27,55 @@ pub fn run(taken: bool) -> eframe::Result<()> {
             cc.egui_ctx.set_theme(egui::Theme::Light);
             cc.egui_ctx.set_visuals(theme::visuals());
             let current = Shortcuts::load();
-            let key = current.key.map(|k| k.to_string()).unwrap_or_default();
-            let message = taken.then(|| {
+            let message = taken.map(|back| {
+                let key = if back { current.back_key } else { current.key };
+                let key = key.map(|k| k.to_string()).unwrap_or_default();
                 (false, format!("{key} is used by another program. Choose a different one."))
             });
-            Ok(Box::new(Settings { current, recording: taken.then_some(false), message }))
+            Ok(Box::new(Settings { current, recording: taken.map(|back| Slot { back, mouse: false }), message }))
         }),
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    back: bool,
+    mouse: bool,
+}
+
+impl Slot {
+    fn of(self, all: &mut Shortcuts) -> &mut Option<Shortcut> {
+        match (self.back, self.mouse) {
+            (false, false) => &mut all.key,
+            (false, true) => &mut all.mouse,
+            (true, false) => &mut all.back_key,
+            (true, true) => &mut all.back_mouse,
+        }
+    }
+}
+
 struct Settings {
     current: Shortcuts,
-    /// Waiting for a key (false) or a mouse button (true)
-    recording: Option<bool>,
+    /// Waiting for a key or a mouse button for this one
+    recording: Option<Slot>,
     message: Option<(bool, String)>,
 }
 
 impl Settings {
-    fn apply(&mut self, new: Shortcut) {
+    fn apply(&mut self, slot: Slot, new: Shortcut) {
+        let mut all = self.current;
+        let same = *slot.of(&mut all) == Some(new);
         if !new.is_safe() {
             self.message = Some((false, "Add Ctrl or Alt to that key, or use F1-F24.".into()));
-        } else if ![self.current.key, self.current.mouse].contains(&Some(new)) && !platform::is_available(new) {
+        } else if !same && all.all().contains(&Some(new)) {
+            let what = if slot.back { "opens the menu" } else { "goes back" };
+            self.message = Some((false, format!("{new} already {what}.")));
+        } else if !same && !platform::is_available(new) {
             self.message = Some((false, format!("{new} is used by another program.")));
         } else {
-            let mut all = self.current;
-            *(if new.is_mouse() { &mut all.mouse } else { &mut all.key }) = Some(new);
-            self.save(all, format!("Saved. {new} opens the menu."));
+            *slot.of(&mut all) = Some(new);
+            let what = if slot.back { "goes back" } else { "opens the menu" };
+            self.save(all, format!("Saved. {new} {what}."));
         }
     }
 
@@ -62,14 +90,14 @@ impl Settings {
         });
     }
 
-    fn row(&mut self, ui: &mut egui::Ui, mouse: bool) {
-        let now = if mouse { self.current.mouse } else { self.current.key };
-        let recording = self.recording == Some(mouse);
+    fn row(&mut self, ui: &mut egui::Ui, slot: Slot) {
+        let now = *slot.of(&mut self.current);
+        let recording = self.recording == Some(slot);
         ui.horizontal(|ui| {
             ui.set_height(44.0);
-            ui.add_sized([76.0, 30.0], egui::Label::new(if mouse { "Mouse" } else { "Keyboard" }));
+            ui.add_sized([76.0, 30.0], egui::Label::new(if slot.mouse { "Mouse" } else { "Keyboard" }));
             let text = match now {
-                _ if recording && mouse => "Press a button…".into(),
+                _ if recording && slot.mouse => "Press a button…".into(),
                 _ if recording => "Press keys…".into(),
                 Some(s) => s.to_string(),
                 None => "None".into(),
@@ -77,35 +105,44 @@ impl Settings {
             let text = RichText::new(text).size(19.0).strong().color(if now.is_some() || recording { INK } else { MUTED });
             ui.add_sized([180.0, 30.0], egui::Label::new(text));
             if ui.button(if recording { "Cancel" } else { "Change" }).clicked() {
-                self.recording = (!recording).then_some(mouse);
+                self.recording = (!recording).then_some(slot);
                 self.message = None;
             }
-            // One has to stay.
-            let other = if mouse { self.current.key } else { self.current.mouse };
-            if now.is_some() && other.is_some() && !recording && ui.button("Remove").clicked() {
+            // One that opens the menu has to stay.
+            let needed = !slot.back && (self.current.key.is_none() || self.current.mouse.is_none());
+            if now.is_some() && !needed && !recording && ui.button("Remove").clicked() {
                 let mut all = self.current;
-                *(if mouse { &mut all.mouse } else { &mut all.key }) = None;
+                *slot.of(&mut all) = None;
                 self.save(all, "Removed.".into());
             }
         });
     }
-}
 
-impl eframe::App for Settings {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if let Some(mouse) = self.recording {
-            let new = ctx.input(|i| i.events.iter().filter_map(recorded).find(|s| s.is_mouse() == mouse));
+    fn frame(&mut self, ctx: &egui::Context) {
+        let before = self.recording;
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.recording.take().is_none() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        if let Some(slot) = self.recording {
+            let new = ctx.input(|i| i.events.iter().filter_map(recorded).find(|s| s.is_mouse() == slot.mouse));
             if let Some(new) = new {
-                self.apply(new);
+                self.apply(slot, new);
             }
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(SURFACE).inner_margin(24.0))
             .show(ctx, |ui| {
-                ui.label("Open the Fares menu with");
-                ui.add_space(8.0);
-                self.row(ui, false);
-                self.row(ui, true);
+                for (back, title) in [(false, "Open the Fares menu with"), (true, "Go back with")] {
+                    ui.label(title);
+                    ui.add_space(4.0);
+                    self.row(ui, Slot { back, mouse: false });
+                    self.row(ui, Slot { back, mouse: true });
+                    ui.add_space(8.0);
+                }
+                ui.weak("Back returns to the previous ring. With the menu closed, it opens the ring you used last and closes the Fares window in use.");
                 ui.add_space(8.0);
                 ui.weak("Examples: Ctrl+Alt+F or F9; middle button, side buttons or Ctrl+middle button.");
                 ui.add_space(8.0);
@@ -113,6 +150,16 @@ impl eframe::App for Settings {
                     ui.colored_label(if *ok { INK } else { ERROR }, message);
                 }
             });
+        if self.recording != before {
+            let title = if self.recording.is_some() { RECORDING } else { TITLE };
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.into()));
+        }
+    }
+}
+
+impl eframe::App for Settings {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.frame(ctx);
     }
 }
 
@@ -147,6 +194,36 @@ fn virtual_key(key: Key) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(ui: &mut Settings, ctx: &egui::Context, events: Vec<Event>) -> Vec<ViewportCommand> {
+        let out = ctx.run(egui::RawInput { events, ..Default::default() }, |c| ui.frame(c));
+        out.viewport_output[&egui::ViewportId::ROOT].commands.clone()
+    }
+
+    #[test]
+    fn one_shortcut_cannot_do_two_things() {
+        let (ctx, slot) = (egui::Context::default(), Slot { back: true, mouse: true });
+        let current = Shortcuts { mouse: "Mouse5".parse().ok(), ..Default::default() };
+        let mut ui = Settings { current, recording: Some(slot), message: None };
+        let modifiers = egui::Modifiers::NONE;
+        let (pos, button) = (egui::Pos2::ZERO, PointerButton::Extra2);
+        frame(&mut ui, &ctx, vec![Event::PointerButton { pos, button, pressed: true, modifiers }]);
+        assert_eq!(ui.message, Some((false, "Mouse5 already opens the menu.".into())));
+        assert!(ui.current == current && ui.recording == Some(slot));
+    }
+
+    #[test]
+    fn escape_stops_waiting_and_then_closes() {
+        let ctx = egui::Context::default();
+        let slot = Slot { back: true, mouse: false };
+        let mut ui = Settings { current: Shortcuts::default(), recording: Some(slot), message: None };
+        let modifiers = egui::Modifiers::NONE;
+        let key = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers };
+        let commands = frame(&mut ui, &ctx, vec![key(true), key(false)]);
+        assert!(ui.recording.is_none() && commands.contains(&ViewportCommand::Title(TITLE.into())));
+        assert!(!commands.contains(&ViewportCommand::Close));
+        assert!(frame(&mut ui, &ctx, vec![key(true)]).contains(&ViewportCommand::Close));
+    }
 
     #[test]
     fn maps_egui_keys() {

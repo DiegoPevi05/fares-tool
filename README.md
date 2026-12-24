@@ -25,7 +25,7 @@ cargo build --release -p fares-gui
 The menu opens once, then Fares waits in the background:
 
 - **Ctrl+Alt+F**, or a mouse button of your choice, opens the menu around the mouse, in any program. Press it again, press Esc, or click elsewhere to close it.
-- **Hover or click** a category (Image) to open its options. Hover or click the center to go back.
+- **Click** a category (Image) to open its options. Click the center to go back.
 - **Click** a tool to use it. Crop, Resize, Convert and Draw open the image selected in Explorer, or ask for a file.
 - **Image > Screenshot** freezes the screen: drag an area, or click for the whole monitor. It opens in the editor, ready to draw on. Nothing is kept until you save it (by default in Pictures\Screenshots).
 - **Image > Color** shows the pixels around the mouse. Click copies the color as HEX, Shift+click as RGB.
@@ -36,7 +36,8 @@ The menu opens once, then Fares waits in the background:
 - **Code > Ports** shows which program uses which port, in Windows and WSL, and stops it after a second click.
 - **Code > Generate** copies a new UUID, a password, the Unix time or the date (ISO 8601, UTC).
 - **Settings** is the center of the main menu.
-- **Settings > Shortcut** sets one key combination and one mouse button (middle or side buttons); both work. They are saved in `%APPDATA%\fares\shortcut.txt`.
+- **Back** (the mouse button Mouse4 unless changed) returns to the previous ring. With the menu closed, in any program, it opens the ring used last; a Fares window in use is closed first. The button no longer goes back in browsers, unless you remove or change it.
+- **Settings > Shortcut** sets a key combination and a mouse button (middle or side buttons) for opening the menu, and others for going back. They are saved in `%APPDATA%\fares\shortcut.txt`.
 - **Settings > Quit** stops Fares.
 
 Other ways to start it:

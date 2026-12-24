@@ -127,7 +127,8 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     {
         if first == Some("--settings") {
-            return settings::run(args.iter().any(|a| a == "--taken"));
+            let taken = [("--taken", false), ("--back-taken", true)];
+            return settings::run(taken.into_iter().find(|t| args.iter().any(|a| a == t.0)).map(|t| t.1));
         }
         if first == Some("--video") {
             let id = args.get(1).and_then(|a| a.to_str());

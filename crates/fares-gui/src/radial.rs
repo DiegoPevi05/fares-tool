@@ -38,15 +38,9 @@ const CORNER: f32 = 12.0;
 /// Room for copied text or an image in a slice.
 const CLIP_ROOM: Vec2 = vec2(74.0, 50.0);
 
-/// Hovering this long opens a sub-ring (or goes back, over the hub).
-const HOVER_OPEN: f64 = 0.16;
-const HOVER_BACK: f64 = 0.35;
 /// Ring change animation. Input is ignored while it runs, so a click aimed at
 /// the old ring cannot land on the new one.
 const TRANSITION: f64 = 0.30;
-/// The pointer usually rests on a slice of the new ring. A click only counts
-/// after it moved or this long, in case it was meant for the previous ring.
-const SETTLE: f64 = 0.7;
 const CLOSING: f64 = 0.12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,10 +298,6 @@ pub struct RadialMenu {
     previous: Option<(Ring, bool)>,
     previous_glow: [f32; 8],
     changed_at: f64,
-    hover: Option<(Target, f64)>,
-    /// Pointer position when the ring changed; hovering counts once it moves.
-    rest: Option<Vec2>,
-    moved: bool,
     closing_at: Option<f64>,
     glow: [f32; 8],
     last_time: f64,
@@ -330,9 +320,6 @@ impl RadialMenu {
             previous: None,
             previous_glow: [0.0; 8],
             changed_at: now,
-            hover: None,
-            rest: None,
-            moved: false,
             closing_at: None,
             glow: [0.0; 8],
             last_time: now,
@@ -340,6 +327,16 @@ impl RadialMenu {
             projects: vec![],
             project: 0,
         }
+    }
+
+    /// Start at `ring`, with the way back to the first one. `project` is the
+    /// one chosen, for the ring that opens it.
+    pub fn start_at(&mut self, ring: Ring, project: usize) {
+        (self.ring, self.project) = (ring, project);
+    }
+
+    pub fn place(&self) -> (Ring, usize) {
+        (self.ring, self.project)
     }
 
     pub fn close(&mut self, now: f64) {
@@ -358,9 +355,6 @@ impl RadialMenu {
         self.previous = Some((self.ring, deeper));
         self.ring = ring;
         self.changed_at = now;
-        self.hover = None;
-        self.rest = None;
-        self.moved = false;
         self.previous_glow = std::mem::take(&mut self.glow);
     }
 
@@ -382,6 +376,13 @@ impl RadialMenu {
                 self.go(Ring::Project, true, now);
             }
             _ => {}
+        }
+    }
+
+    /// The "back" shortcut: the previous ring, or close the first one.
+    pub fn go_back(&mut self, now: f64) {
+        if !self.is_closing() && self.back(now) == Outcome::Dismissed {
+            self.close(now);
         }
     }
 
@@ -409,22 +410,18 @@ impl RadialMenu {
         Some(Target::Slice(i.min(items(self.ring).len() - 1)))
     }
 
-    /// Advance the menu. `pointer` is relative to the menu center.
+    /// Advance the menu. Only clicks change something, never hovering.
+    /// `pointer` is relative to the menu center.
     fn step(&mut self, now: f64, pointer: Option<Vec2>, clicked: bool) -> Outcome {
         if self.is_closing() {
             return Outcome::None;
-        }
-        if let Some(p) = pointer {
-            let rest = *self.rest.get_or_insert(p);
-            self.moved |= (p - rest).length() > 4.0;
         }
         if now - self.changed_at < TRANSITION {
             return Outcome::None;
         }
         let target = pointer.and_then(|p| self.target_at(p));
 
-        let settled = self.moved || self.previous.is_none() || now - self.changed_at >= SETTLE;
-        if clicked && settled {
+        if clicked {
             return match target {
                 Some(Target::Hub) => self.hub(now),
                 Some(Target::Slice(i)) => match items(self.ring)[i].kind {
@@ -443,20 +440,6 @@ impl RadialMenu {
             };
         }
 
-        match (target, self.hover) {
-            (None, _) => self.hover = None,
-            (Some(t), Some((old, _))) if t == old => {}
-            (Some(t), _) => self.hover = Some((t, now)),
-        }
-        if let (true, Some((target, since))) = (self.moved, self.hover) {
-            match target {
-                Target::Slice(i) if now - since >= HOVER_OPEN => self.deeper(i, now),
-                Target::Hub if now - since >= HOVER_BACK && self.ring != self.root => {
-                    self.back(now);
-                }
-                _ => {}
-            }
-        }
         Outcome::None
     }
 
@@ -1083,37 +1066,33 @@ mod tests {
     }
 
     #[test]
-    fn late_click_on_the_old_slice_does_not_run_an_action() {
+    fn hovering_never_opens_or_runs_anything() {
         let mut m = ready();
-        let image = Some(find(Ring::Main, "Image"));
-        m.step(1.0, image, false);
-        m.step(1.2, image, false);
-        assert_eq!(m.ring, Ring::Image);
-        // Still aiming at "Image", but Crop is under the pointer now.
-        assert_eq!(m.step(1.6, image, true), Outcome::None);
-        // Waiting makes it a deliberate click.
-        assert_eq!(m.step(2.0, image, true), Outcome::Chosen(Action::Tool(Tool::Crop)));
-    }
-
-    #[test]
-    fn hover_opens_after_a_short_dwell() {
-        let mut m = ready();
-        let image = Some(find(Ring::Main, "Image"));
-        m.step(1.0, image, false);
-        assert_eq!(m.ring, Ring::Main);
-        m.step(1.2, image, false);
-        assert_eq!(m.ring, Ring::Image);
-    }
-
-    #[test]
-    fn hover_never_runs_an_action() {
-        let mut m = ready();
-        m.step(1.0, Some(find(Ring::Main, "Image")), true);
-        let crop = Some(find(Ring::Image, "Crop"));
+        let image = find(Ring::Main, "Image");
+        // Resting, and moving a little within the slice
         for i in 0..100 {
-            assert_eq!(m.step(2.0 + i as f64 * 0.05, crop, false), Outcome::None);
+            let p = image + vec2((i % 10) as f32, 0.0);
+            assert_eq!(m.step(1.0 + i as f64 * 0.05, Some(p), false), Outcome::None);
+            assert_eq!(m.ring, Ring::Main);
         }
-        assert_eq!(m.step(9.0, crop, true), Outcome::Chosen(Action::Tool(Tool::Crop)));
+        m.step(7.0, Some(image), true);
+        assert_eq!(m.ring, Ring::Image);
+        for (i, p) in [find(Ring::Image, "Crop"), Vec2::ZERO].into_iter().enumerate() {
+            for n in 0..50 {
+                assert_eq!(m.step(8.0 + i as f64 * 5.0 + n as f64 * 0.05, Some(p), false), Outcome::None);
+                assert_eq!(m.ring, Ring::Image);
+            }
+        }
+    }
+
+    #[test]
+    fn double_click_opens_only_the_first_ring() {
+        let mut m = ready();
+        let image = Some(find(Ring::Main, "Image"));
+        m.step(1.0, image, true);
+        assert_eq!(m.step(1.2, image, true), Outcome::None);
+        assert_eq!(m.ring, Ring::Image);
+        assert_eq!(m.step(1.6, image, true), Outcome::Chosen(Action::Tool(Tool::Crop)));
     }
 
     #[test]
@@ -1135,21 +1114,37 @@ mod tests {
     }
 
     #[test]
+    fn back_shortcut_returns_ring_by_ring_and_then_closes() {
+        let mut m = ready();
+        m.step(1.0, Some(find(Ring::Main, "Code")), true);
+        m.step(2.0, Some(find(Ring::Code, "Generate")), true);
+        assert_eq!(m.ring, Ring::Generate);
+        m.go_back(3.0);
+        assert_eq!(m.ring, Ring::Code);
+        m.go_back(3.1);
+        assert_eq!((m.ring, m.is_closing()), (Ring::Main, false));
+        m.go_back(4.0);
+        assert!(m.is_closing());
+    }
+
+    #[test]
+    fn starting_at_a_ring_keeps_the_way_back() {
+        let mut m = RadialMenu::new(Ring::Main, 0.0);
+        m.start_at(Ring::Project, 2);
+        assert_eq!(m.place(), (Ring::Project, 2));
+        let claude = Some(find(Ring::Project, "Claude"));
+        assert_eq!(m.step(1.0, claude, true), Outcome::Chosen(Action::Project(2, App::Claude)));
+        for ring in [Ring::Projects, Ring::Code, Ring::Main] {
+            m.go_back(2.0);
+            assert_eq!((m.ring, m.is_closing()), (ring, false));
+        }
+    }
+
+    #[test]
     fn hub_closes_a_menu_that_started_deeper() {
         let mut m = RadialMenu::new(Ring::Edit, 0.0);
         assert!(items(Ring::Edit).iter().all(|it| it.kind != Kind::Run(Action::Screenshot)));
         assert_eq!(m.step(1.0, Some(Vec2::ZERO), true), Outcome::Dismissed);
-    }
-
-    #[test]
-    fn resting_pointer_does_not_open_anything() {
-        // Near a screen edge the menu is shifted and may appear under the pointer.
-        let mut m = RadialMenu::new(Ring::Main, 0.0);
-        let image = Some(find(Ring::Main, "Image"));
-        for i in 0..50 {
-            m.step(i as f64 * 0.1, image, false);
-        }
-        assert_eq!(m.ring, Ring::Main);
     }
 
     #[test]

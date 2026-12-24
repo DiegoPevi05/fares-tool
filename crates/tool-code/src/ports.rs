@@ -201,7 +201,7 @@ pub fn stop(port: &Port, force: bool) -> Result<(), String> {
             let until = Instant::now() + Duration::from_secs(3);
             while same(in_distribution(d)?) {
                 if Instant::now() > until {
-                    return Err(format!("{} is still running.", port.name));
+                    return Err(format!("{} is still running. Force ends it at once.", port.name));
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }

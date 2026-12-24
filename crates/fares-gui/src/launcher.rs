@@ -70,6 +70,8 @@ struct Launcher {
     new_clips: (mpsc::Sender<NewClips>, mpsc::Receiver<NewClips>),
     /// The projects used last
     projects: Vec<Project>,
+    /// The ring used last, and the project if it is about one
+    last: (Ring, Option<Project>),
     /// When projects were last looked for
     looked: Option<Instant>,
 }
@@ -96,6 +98,7 @@ impl Launcher {
             clips: vec![],
             new_clips: mpsc::channel(),
             projects: vec![],
+            last: (Ring::Main, None),
             looked: None,
         };
         if launcher.one_shot.is_none() {
@@ -194,6 +197,16 @@ impl Launcher {
         }
     }
 
+    fn start_at_last(&mut self) {
+        let Some(menu) = &mut self.menu else { return };
+        // Their order changes when one is opened.
+        let at = |p: &Project| self.projects.iter().position(|q| q == p);
+        match (self.last.0, self.last.1.as_ref().and_then(at)) {
+            (Ring::Project, None) => menu.start_at(Ring::Projects, 0),
+            (ring, project) => menu.start_at(ring, project.unwrap_or(0)),
+        }
+    }
+
     fn receive_clips(&mut self, ctx: &egui::Context) {
         while let Ok(new) = self.new_clips.1.try_recv() {
             let old = std::mem::take(&mut self.clips);
@@ -227,7 +240,7 @@ impl eframe::App for Launcher {
         let now = ctx.input(|i| i.time);
         while let Ok(event) = self.overlay.events.try_recv() {
             match event {
-                Event::Opened => {
+                Event::Opened(last) => {
                     self.overlay.reset_clicks();
                     self.selection.clear();
                     let root = match &self.one_shot {
@@ -241,17 +254,26 @@ impl eframe::App for Launcher {
                         self.load_clips(ctx);
                         self.load_projects();
                     }
+                    if last {
+                        self.start_at_last();
+                    }
                 }
                 Event::CloseRequested => {
                     if let Some(menu) = &mut self.menu {
                         menu.close(now);
                     }
                 }
+                Event::Back => {
+                    if let Some(menu) = &mut self.menu {
+                        menu.go_back(now);
+                    }
+                }
                 Event::Selection(files) => {
                     self.selection = files;
                 }
-                Event::ShortcutTaken => {
-                    spawn(&["--settings".as_ref(), "--taken".as_ref()]);
+                Event::ShortcutTaken(back) => {
+                    let which = if back { "--back-taken" } else { "--taken" };
+                    spawn(&["--settings".as_ref(), which.as_ref()]);
                 }
             }
         }
@@ -262,6 +284,12 @@ impl eframe::App for Launcher {
         if menu.is_closed(now) {
             // The last painted frame was fully transparent, so nothing stale
             // flashes the next time the window is shown.
+            let (ring, project) = menu.place();
+            // Leaving through the first ring does not forget the last one.
+            if ring != Ring::Main {
+                let project = self.projects.get(project).filter(|_| ring == Ring::Project);
+                self.last = (ring, project.cloned());
+            }
             self.menu = None;
             self.overlay.hide();
             if let Some(what) = self.screenshot.take() {

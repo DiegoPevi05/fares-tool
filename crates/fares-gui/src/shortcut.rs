@@ -1,4 +1,5 @@
-//! The shortcuts that open the menu, one of the keyboard and one of the mouse: parsing, display, and where it is saved.
+//! The shortcuts that open the menu and that go back, each with one of the keyboard and one of
+//! the mouse: parsing, display, and where they are saved.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -48,16 +49,21 @@ impl Shortcut {
 
 }
 
-/// At least one of them is set.
+/// At least one of those that open the menu is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shortcuts {
     pub key: Option<Shortcut>,
     pub mouse: Option<Shortcut>,
+    /// To the previous ring, or to the last one with the menu closed.
+    pub back_key: Option<Shortcut>,
+    pub back_mouse: Option<Shortcut>,
 }
+
+const BACK: Shortcut = Shortcut { ctrl: false, alt: false, shift: false, win: false, button: Button::Mouse4 };
 
 impl Default for Shortcuts {
     fn default() -> Self {
-        Self { key: Some(Shortcut::default()), mouse: None }
+        Self { key: Some(Shortcut::default()), mouse: None, back_key: None, back_mouse: Some(BACK) }
     }
 }
 
@@ -80,28 +86,39 @@ impl Shortcuts {
         std::fs::write(path, self.to_string())
     }
 
+    pub fn all(self) -> [Option<Shortcut>; 4] {
+        [self.key, self.mouse, self.back_key, self.back_mouse]
+    }
+
     fn parse(text: &str) -> Self {
-        let mut out = Self { key: None, mouse: None };
+        let mut out = Self { key: None, mouse: None, ..Self::default() };
         for line in text.lines() {
             let (name, value) = line.split_once('=').unwrap_or(("", line));
-            match (name.trim(), value.parse::<Shortcut>()) {
+            let new = value.parse::<Shortcut>().ok();
+            let (key, mouse) = (new.filter(|s| !s.is_mouse()), new.filter(|s| s.is_mouse()));
+            match name.trim() {
                 // Written when there was only one. The keyboard works as well now.
-                ("", Ok(s)) if s.is_mouse() => out = Self { key: Some(Shortcut::default()), mouse: Some(s) },
-                ("" | "keyboard", Ok(s)) if !s.is_mouse() => out.key = Some(s),
-                ("mouse", Ok(s)) if s.is_mouse() => out.mouse = Some(s),
+                "" if new.is_some() => (out.key, out.mouse) = (key.or(Some(Shortcut::default())), mouse),
+                "keyboard" => out.key = key,
+                "mouse" => out.mouse = mouse,
+                "back-keyboard" => out.back_key = key,
+                "back-mouse" => out.back_mouse = mouse,
                 _ => {}
             }
         }
         if out.key.is_none() && out.mouse.is_none() {
-            return Self::default();
+            out.key = Some(Shortcut::default());
         }
+        // Opening is more important.
+        out.back_key = out.back_key.filter(|s| out.key != Some(*s));
+        out.back_mouse = out.back_mouse.filter(|s| out.mouse != Some(*s));
         out
     }
 }
 
 impl fmt::Display for Shortcuts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (name, s) in [("keyboard", self.key), ("mouse", self.mouse)] {
+        for (name, s) in ["keyboard", "mouse", "back-keyboard", "back-mouse"].into_iter().zip(self.all()) {
             match s {
                 Some(s) => writeln!(f, "{name}={s}")?,
                 None => writeln!(f, "{name}=none")?,
@@ -190,14 +207,26 @@ mod tests {
     #[test]
     fn one_for_the_keyboard_and_one_for_the_mouse() {
         let s = |t: &str| t.parse::<Shortcut>().ok();
-        let both = Shortcuts { key: s("Ctrl+Alt+F"), mouse: s("Mouse5") };
+        let both = Shortcuts { key: s("Ctrl+Alt+F"), mouse: s("Mouse5"), ..Default::default() };
         assert_eq!(Shortcuts::parse("Mouse5"), both, "the file of earlier versions");
-        assert_eq!(Shortcuts::parse("F9"), Shortcuts { key: s("F9"), mouse: None });
+        assert_eq!(Shortcuts::parse("F9"), Shortcuts { key: s("F9"), ..Default::default() });
         for t in [both, Shortcuts { key: None, ..both }, Shortcuts { mouse: None, ..both }] {
             assert_eq!(Shortcuts::parse(&t.to_string()), t);
         }
         for t in ["", "keyboard=none\nmouse=none\n", "keyboard=Mouse4", "nonsense"] {
             assert_eq!(Shortcuts::parse(t), Shortcuts::default(), "{t}");
+        }
+    }
+
+    #[test]
+    fn going_back_has_its_own_shortcuts() {
+        let s = |t: &str| t.parse::<Shortcut>().ok();
+        let old = Shortcuts::parse("keyboard=Ctrl+Alt+F\nmouse=Mouse5\n");
+        assert_eq!((old.back_key, old.back_mouse), (None, s("Mouse4")), "files without it");
+        assert_eq!(Shortcuts::parse("Mouse4").back_mouse, None, "opens the menu already");
+        for (back_key, back_mouse) in [(None, None), (s("Ctrl+Alt+B"), None), (s("F9"), s("Ctrl+Middle"))] {
+            let t = Shortcuts { back_key, back_mouse, ..old };
+            assert_eq!(Shortcuts::parse(&t.to_string()), t);
         }
     }
 

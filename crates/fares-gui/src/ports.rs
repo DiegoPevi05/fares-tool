@@ -17,6 +17,8 @@ const ROW: f32 = 48.0;
 const SEARCH: f32 = 48.0;
 /// Seconds between looks
 const EVERY: f64 = 2.5;
+/// Seconds to confirm
+const SURE: f64 = 5.0;
 
 type Look = Arc<dyn Fn() -> Result<Vec<Port>, String> + Send + Sync>;
 type Stop = Arc<dyn Fn(&Port, bool) -> Result<(), String> + Send + Sync>;
@@ -47,8 +49,8 @@ struct Ports {
     looking: [bool; 2],
     looked: f64,
     search: String,
-    /// The next click on its button does it.
-    sure: Option<Port>,
+    /// The next click on its button does it, until this time.
+    sure: Option<(Port, f64)>,
     stopping: Option<Port>,
     /// Did not want to end when asked.
     stubborn: Option<Port>,
@@ -210,17 +212,19 @@ impl Ports {
         if !port.can_stop {
             return;
         }
-        let is = |other: &Option<Port>| other.as_ref() == Some(port);
+        let same = |o: &Port| (o.number, o.pid, &o.place) == (port.number, port.pid, &port.place);
+        let is = |other: &Option<Port>| other.as_ref().is_some_and(same);
         if is(&self.stopping) {
-            p.text(button.center(), Align2::CENTER_CENTER, "…", FontId::proportional(14.0), MUTED);
+            p.text(button.center(), Align2::CENTER_CENTER, "Stopping…", FontId::proportional(13.0), MUTED);
             return;
         }
         let id = Id::new(("stop", port.number, port.pid, side(&port.place)));
-        let resp = ui.interact(button, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        if !resp.hovered() && is(&self.sure) {
-            self.sure = None;
-        }
-        let (sure, force) = (is(&self.sure), is(&self.stubborn));
+        // Also dragging, or the list would take a click with a slip of the mouse as scrolling.
+        let resp = ui.interact(button, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+        let clicked = resp.clicked() || resp.drag_stopped() && resp.contains_pointer();
+        let now = ui.input(|i| i.time);
+        let sure = self.sure.as_ref().is_some_and(|(p, until)| same(p) && now < *until);
+        let force = is(&self.stubborn);
         let fill = match (sure, resp.hovered()) {
             (true, _) => ERROR,
             (_, true) => Color32::from_gray(225),
@@ -230,9 +234,10 @@ impl Ports {
         let text = if sure { "Sure?" } else if force { "Force" } else { "Stop" };
         let color = if sure { SURFACE } else { INK };
         p.text(button.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), color);
-        if resp.clicked() && self.stopping.is_none() {
+        if clicked && self.stopping.is_none() {
             if !sure {
-                self.sure = Some(port.clone());
+                self.sure = Some((port.clone(), now + SURE));
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(SURE));
                 return;
             }
             self.sure = None;
@@ -284,33 +289,49 @@ mod tests {
         });
         let mut ui = Ports::new(&ctx, [Arc::new(move || Ok(win.clone())), Arc::new(move || Ok(linux.clone()))], stop);
         let mut time = 0.0;
-        let mut send = |ui: &mut Ports, events: Vec<Event>| {
-            time += 0.02;
+        let mut send = |ui: &mut Ports, step: f64, events: Vec<Event>| {
+            time += step;
             std::thread::sleep(Duration::from_millis(5));
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, WINDOW));
             let _ = ctx.run(RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |c| ui.frame(c));
         };
-        for _ in 0..20 {
-            send(&mut ui, vec![]);
+        for _ in 0..1000 {
+            send(&mut ui, 0.02, vec![]);
+            if ui.lists.iter().all(Option::is_some) {
+                break;
+            }
         }
         assert_eq!(ui.shown().iter().map(|p| p.number).collect::<Vec<_>>(), [5173, 8080, 135]);
         let row = Rect::from_min_size(pos2(MARGIN, BAR + SEARCH), vec2(WINDOW.x - 2.0 * MARGIN, ROW));
         let at = stop_place(row).center();
-        let mut click = |ui: &mut Ports, pos: Pos2| {
-            let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            for e in [vec![Event::PointerMoved(pos)], vec![], vec![press(true)], vec![press(false)], vec![], vec![], vec![]] {
-                send(ui, e);
+        // Slips a little while the button is down, for `held` seconds
+        let mut click = |ui: &mut Ports, slip: f32, held: f64| {
+            let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let end = at + vec2(slip, 0.0);
+            send(ui, 0.02, vec![Event::PointerMoved(at)]);
+            send(ui, 0.02, vec![press(at, true)]);
+            send(ui, 0.02, vec![Event::PointerMoved(end)]);
+            send(ui, held, vec![]);
+            send(ui, 0.02, vec![press(end, false)]);
+            send(ui, 0.02, vec![]);
+            // The answer comes from another thread.
+            for _ in 0..1000 {
+                if ui.stopping.is_none() {
+                    break;
+                }
+                send(ui, 0.001, vec![]);
             }
         };
-        click(&mut ui, at);
+        click(&mut ui, 0.0, 0.1);
         assert!(ui.sure.is_some() && calls.lock().unwrap().is_empty(), "asks first");
-        click(&mut ui, pos2(100.0, 400.0));
-        assert!(ui.sure.is_none(), "forgets it when the mouse leaves");
-        click(&mut ui, at);
-        click(&mut ui, at);
+        click(&mut ui, -90.0, 0.1);
+        assert!(calls.lock().unwrap().is_empty(), "released elsewhere");
+        click(&mut ui, 0.0, 6.0);
+        assert!(calls.lock().unwrap().is_empty(), "too late, asks again");
+        click(&mut ui, 10.0, 0.1);
         assert_eq!(*calls.lock().unwrap(), [(5173, false)]);
-        click(&mut ui, at);
-        click(&mut ui, at);
+        click(&mut ui, 10.0, 0.1);
+        click(&mut ui, 0.0, 1.0);
         assert_eq!(*calls.lock().unwrap(), [(5173, false), (5173, true)]);
         ui.search = "81".into();
         assert!(ui.shown().is_empty());

@@ -2,14 +2,15 @@
 //! cursor, and reading the file selected in Explorer.
 
 use std::cell::Cell;
+use std::time::Duration;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 
 use eframe::egui;
-use windows::core::{w, Interface, VARIANT};
+use windows::core::{w, Interface, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
@@ -22,7 +23,10 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
@@ -39,31 +43,41 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::settings;
 use crate::shortcut::{Button, Shortcut, Shortcuts};
 
 const HOTKEY_MENU: i32 = 1;
 const HOTKEY_ESCAPE: i32 = 2;
+const HOTKEY_BACK: i32 = 4;
 /// Beyond any monitor layout.
 const OFFSCREEN: i32 = -30000;
 /// Thread messages, sent only to our own listener thread.
 const MSG_TRIGGER: u32 = WM_APP + 1;
 const MSG_HIDDEN: u32 = WM_APP + 2;
+const MSG_BACK: u32 = WM_APP + 3;
+/// A window closed with "back" is gone.
+const MSG_LEFT: u32 = WM_APP + 4;
+
+/// Whether the menu is on the screen.
+static OPEN: AtomicBool = AtomicBool::new(false);
 
 pub enum Event {
-    /// The menu window was just placed at the cursor and shown.
-    Opened,
+    /// The menu window was just placed at the cursor and shown. With true it
+    /// starts at the ring used last.
+    Opened(bool),
     /// Shortcut pressed again, or Escape.
     CloseRequested,
+    /// The "back" shortcut, with the menu open.
+    Back,
     /// File selected in the Explorer window the user was in, if any.
     Selection(Vec<PathBuf>),
-    /// Another program already owns the shortcut.
-    ShortcutTaken,
+    /// Another program already owns the shortcut, the one to go back if true.
+    ShortcutTaken(bool),
 }
 
 /// Owned by the launcher UI; talks to the listener thread.
 pub struct Overlay {
     hwnd: isize,
-    open: Arc<AtomicBool>,
     thread_id: Arc<AtomicU32>,
     pub events: mpsc::Receiver<Event>,
 }
@@ -83,15 +97,14 @@ impl Overlay {
             SetWindowLongPtrW(h, GWL_EXSTYLE, style | extra);
         }
         let (tx, events) = mpsc::channel();
-        let open = Arc::new(AtomicBool::new(false));
         let thread_id = Arc::new(AtomicU32::new(0));
-        let listener = Listener { ctx, hwnd, size, open: open.clone(), tx };
+        let listener = Listener { ctx, hwnd, size, tx };
         let id = thread_id.clone();
         std::thread::spawn(move || {
             id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
             listener.run(resident, show);
         });
-        Self { hwnd, open, thread_id, events }
+        Self { hwnd, thread_id, events }
     }
 
     /// Park the window off-screen. Really hiding it would make eframe spin at
@@ -99,7 +112,7 @@ impl Overlay {
     pub fn hide(&self) {
         unsafe {
             move_away(self.hwnd);
-            self.open.store(false, Ordering::SeqCst);
+            OPEN.store(false, Ordering::SeqCst);
             let id = self.thread_id.load(Ordering::SeqCst);
             let _ = PostThreadMessageW(id, MSG_HIDDEN, WPARAM(0), LPARAM(0));
         }
@@ -134,7 +147,6 @@ struct Listener {
     ctx: egui::Context,
     hwnd: isize,
     size: f32,
-    open: Arc<AtomicBool>,
     tx: mpsc::Sender<Event>,
 }
 
@@ -154,18 +166,20 @@ impl Listener {
                 SetTimer(None, 0, 1000, None);
             }
             if show {
-                self.show();
+                self.show(false);
             }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 match (msg.message, msg.wParam.0 as i32) {
                     (WM_HOTKEY, HOTKEY_ESCAPE) => self.send(Event::CloseRequested),
+                    (WM_HOTKEY, HOTKEY_BACK) | (MSG_BACK, _) => self.back(),
+                    (MSG_LEFT, _) if !OPEN.load(Ordering::SeqCst) => self.show(true),
                     (WM_HOTKEY, _) | (MSG_TRIGGER, _) => {
-                        if self.open.load(Ordering::SeqCst) {
+                        if OPEN.load(Ordering::SeqCst) {
                             self.send(Event::CloseRequested);
                         } else {
-                            self.show();
+                            self.show(false);
                         }
                     }
                     (MSG_HIDDEN, _) => {
@@ -190,24 +204,61 @@ impl Listener {
         hook: &mut Option<HHOOK>,
     ) {
         let _ = UnregisterHotKey(None, HOTKEY_MENU);
+        let _ = UnregisterHotKey(None, HOTKEY_BACK);
         if let Some(h) = hook.take() {
             let _ = UnhookWindowsHookEx(h);
         }
-        MOUSE_SHORTCUT.set(None);
+        MOUSE_SHORTCUTS.set([None; 2]);
         *active = Some(wanted);
         let key = wanted.key.is_none_or(|s| register(HOTKEY_MENU, s).is_ok());
+        let back = wanted.back_key.is_none_or(|s| register(HOTKEY_BACK, s).is_ok());
         // The hook sees every mouse event, so it only exists when needed.
-        if wanted.mouse.is_some() {
-            MOUSE_SHORTCUT.set(wanted.mouse);
+        if wanted.mouse.or(wanted.back_mouse).is_some() {
+            MOUSE_SHORTCUTS.set([wanted.mouse, wanted.back_mouse]);
             *hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0).ok();
         }
         if !key || wanted.mouse.is_some() && hook.is_none() {
-            self.send(Event::ShortcutTaken);
+            self.send(Event::ShortcutTaken(false));
+        } else if !back || wanted.back_mouse.is_some() && hook.is_none() {
+            self.send(Event::ShortcutTaken(true));
         }
     }
 
+    /// One ring back. Without the menu: open it at the ring used last, after
+    /// closing the window in use if it is one of ours.
+    unsafe fn back(&self) {
+        if OPEN.load(Ordering::SeqCst) {
+            self.send(Event::Back);
+            return;
+        }
+        let window = match in_front() {
+            Front::Ours(window) => window,
+            Front::Other => return self.show(true),
+            Front::Busy => return,
+        };
+        if is_dialog(window) {
+            let _ = PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0));
+        } else {
+            // Like the key, so a page looked at closely returns to the others first.
+            let key = WPARAM(VK_ESCAPE.0 as usize);
+            let _ = PostMessageW(window, WM_KEYDOWN, key, LPARAM(0x0001_0001));
+            let _ = PostMessageW(window, WM_KEYUP, key, LPARAM(0xC001_0001));
+        }
+        // Not here: the mouse stands still while this thread is busy.
+        let (window, listener) = (window.0 as isize, GetCurrentThreadId());
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                if !IsWindow(HWND(window as *mut _)).as_bool() {
+                    let _ = PostThreadMessageW(listener, MSG_LEFT, WPARAM(0), LPARAM(0));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+    }
+
     /// Center the window on the cursor, kept inside the monitor's work area.
-    unsafe fn show(&self) {
+    unsafe fn show(&self, last: bool) {
         let hwnd = HWND(self.hwnd as *mut _);
         let foreground = GetForegroundWindow().0 as isize;
         let mut cursor = POINT::default();
@@ -222,14 +273,14 @@ impl Listener {
         let x = (cursor.x - size / 2).min(area.right - size).max(area.left);
         let y = (cursor.y - size / 2).min(area.bottom - size).max(area.top);
 
-        self.open.store(true, Ordering::SeqCst);
+        OPEN.store(true, Ordering::SeqCst);
         // Moving to a monitor with another scale makes the window resize
         // itself, so the final size is applied in a second call.
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, size, size, SWP_NOACTIVATE);
         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, size, size, flags);
         let _ = RegisterHotKey(None, HOTKEY_ESCAPE, MOD_NOREPEAT, VK_ESCAPE.0 as u32);
-        self.send(Event::Opened);
+        self.send(Event::Opened(last));
 
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -237,6 +288,48 @@ impl Listener {
             ctx.request_repaint();
         });
     }
+}
+
+unsafe fn is_dialog(window: HWND) -> bool {
+    let mut class = [0u16; 16];
+    let len = GetClassNameW(window, &mut class) as usize;
+    String::from_utf16_lossy(&class[..len]) == "#32770"
+}
+
+/// The window in use.
+enum Front {
+    Other,
+    /// One of ours that "back" closes
+    Ours(HWND),
+    /// One of ours that needs the button itself
+    Busy,
+}
+
+unsafe fn in_front() -> Front {
+    let window = GetForegroundWindow();
+    let mut pid = 0;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    let ours = std::env::current_exe().unwrap_or_default();
+    if !program_of(pid).is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(&ours)) {
+        return Front::Other;
+    }
+    let mut title = [0u16; 64];
+    let len = GetWindowTextW(window, &mut title) as usize;
+    // "Save as" and the like belong to a window: there the button is for the folders.
+    let owned = GetWindow(window, GW_OWNER).is_ok_and(|w| !w.is_invalid());
+    if owned || String::from_utf16_lossy(&title[..len]) == settings::RECORDING {
+        return Front::Busy;
+    }
+    Front::Ours(window)
+}
+
+unsafe fn program_of(pid: u32) -> Option<PathBuf> {
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let (mut path, mut len) = ([0u16; 1024], 1024);
+    let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len);
+    let _ = CloseHandle(process);
+    result.ok()?;
+    Some(PathBuf::from(String::from_utf16_lossy(&path[..len as usize])))
 }
 
 unsafe fn register(id: i32, s: Shortcut) -> windows::core::Result<()> {
@@ -262,32 +355,39 @@ pub fn is_available(s: Shortcut) -> bool {
 
 thread_local! {
     // Low-level hooks run on the thread that installed them.
-    static MOUSE_SHORTCUT: Cell<Option<Shortcut>> = const { Cell::new(None) };
-    static SWALLOW_UP: Cell<bool> = const { Cell::new(false) };
+    /// Opening the menu and going back
+    static MOUSE_SHORTCUTS: Cell<[Option<Shortcut>; 2]> = const { Cell::new([None; 2]) };
+    static SWALLOW_UP: Cell<Option<Button>> = const { Cell::new(None) };
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let msg = wparam.0 as u32;
     if code >= 0 && matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP) {
-        if let Some(s) = MOUSE_SHORTCUT.get() {
-            let data = (*(lparam.0 as *const MSLLHOOKSTRUCT)).mouseData >> 16;
-            let button = match (msg, data) {
-                (WM_MBUTTONDOWN | WM_MBUTTONUP, _) => Button::Middle,
-                (_, 1) => Button::Mouse4,
-                _ => Button::Mouse5,
+        let data = (*(lparam.0 as *const MSLLHOOKSTRUCT)).mouseData >> 16;
+        let button = match (msg, data) {
+            (WM_MBUTTONDOWN | WM_MBUTTONUP, _) => Button::Middle,
+            (_, 1) => Button::Mouse4,
+            _ => Button::Mouse5,
+        };
+        if matches!(msg, WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+            let [open, back] = MOUSE_SHORTCUTS.get();
+            let pressed = |s: Option<Shortcut>| s.is_some_and(|s| s.button == button && modifiers_match(s));
+            let message = if pressed(open) {
+                Some(MSG_TRIGGER)
+            } else if pressed(back) && !matches!(in_front(), Front::Busy) {
+                Some(MSG_BACK)
+            } else {
+                None
             };
-            if button == s.button {
-                let is_down = matches!(msg, WM_MBUTTONDOWN | WM_XBUTTONDOWN);
-                if is_down && modifiers_match(s) {
-                    SWALLOW_UP.set(true);
-                    let _ = PostThreadMessageW(GetCurrentThreadId(), MSG_TRIGGER, WPARAM(0), LPARAM(0));
-                    return LRESULT(1);
-                }
-                // The program below never saw the press, so hide the release.
-                if !is_down && SWALLOW_UP.replace(false) {
-                    return LRESULT(1);
-                }
+            if let Some(message) = message {
+                SWALLOW_UP.set(Some(button));
+                let _ = PostThreadMessageW(GetCurrentThreadId(), message, WPARAM(0), LPARAM(0));
+                return LRESULT(1);
             }
+        } else if SWALLOW_UP.get() == Some(button) {
+            // The program below never saw the press, so hide the release.
+            SWALLOW_UP.set(None);
+            return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
