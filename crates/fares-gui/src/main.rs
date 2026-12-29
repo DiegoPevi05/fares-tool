@@ -12,30 +12,35 @@
 //!   fares-gui --background          like no arguments, without opening the menu now
 //!   fares-gui --settings            choose the shortcuts
 //!
-//! The menu and the shortcut need Windows; elsewhere only the editor is available.
+//! On Linux nothing stays in the background: the desktop starts it for its own shortcut, it
+//! shows the menu once, and `--menu` is the same as no arguments. There are no video, PDF,
+//! clipboard and screen tools yet.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Some tools wait for their Linux version.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
+mod clip;
 #[cfg(windows)]
 mod clipboard;
+mod copy_path;
 mod draw;
 mod editor;
 mod geometry;
 #[cfg(windows)]
 mod launcher;
+#[cfg(not(windows))]
+mod linux;
 #[cfg(windows)]
 mod pdf;
-#[cfg(windows)]
 mod ports;
-#[cfg(windows)]
 mod projects;
 #[cfg(windows)]
 mod platform;
+mod nav;
 mod radial;
 #[cfg(windows)]
 mod screenshot;
-#[cfg(windows)]
 mod settings;
-#[cfg(windows)]
 mod shortcut;
 mod theme;
 #[cfg(windows)]
@@ -124,6 +129,13 @@ fn main() -> eframe::Result<()> {
         };
     }
 
+    if first == Some("--projects") {
+        return projects::run();
+    }
+    if first == Some("--ports") {
+        return ports::run();
+    }
+
     #[cfg(windows)]
     {
         if first == Some("--settings") {
@@ -158,16 +170,10 @@ fn main() -> eframe::Result<()> {
             return clipboard::run();
         }
         if first == Some("--screenshot") {
-            return screenshot::run(false);
+            return screenshot::run(false, args.iter().any(|a| a == "--keys"));
         }
         if first == Some("--color") {
-            return screenshot::run(true);
-        }
-        if first == Some("--projects") {
-            return projects::run();
-        }
-        if first == Some("--ports") {
-            return ports::run();
+            return screenshot::run(true, args.iter().any(|a| a == "--keys"));
         }
         if first == Some("--background") {
             return launcher::run(None, false);
@@ -175,7 +181,15 @@ fn main() -> eframe::Result<()> {
         launcher::run(args.first().map(PathBuf::from), true)
     }
     #[cfg(not(windows))]
-    editor::run(args.first().map(PathBuf::from), None, false)
+    match first {
+        Some("--settings") => settings::run(None),
+        Some("--copy") => {
+            linux::keep_copied();
+            Ok(())
+        }
+        None | Some("--menu") => linux::run(),
+        _ => editor::run(args.first().map(PathBuf::from), None, false),
+    }
 }
 
 const IMAGES: [&str; 8] = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"];

@@ -1,9 +1,10 @@
 //! Folders with a git repository, and the ways to open them.
 
 use std::collections::HashMap;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{wsl, Place};
@@ -66,7 +67,13 @@ impl Project {
         self.path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(&self.path)
     }
 
+    #[cfg(not(windows))]
+    pub fn from_folder(folder: &Path) -> Option<Self> {
+        Some(Self { place: Place::Wsl(wsl::distributions(true).pop()?), path: folder.to_str()?.into() })
+    }
+
     /// A folder chosen in a window of Windows, which can be inside WSL.
+    #[cfg(windows)]
     pub fn from_folder(folder: &Path) -> Option<Self> {
         let path = folder.to_str()?;
         let inside = ["\\\\wsl.localhost\\", "\\\\wsl$\\"].iter().find_map(|p| {
@@ -82,6 +89,7 @@ impl Project {
     }
 
     /// The folder as Windows sees it.
+    #[cfg(windows)]
     fn folder(&self) -> String {
         match &self.place {
             Place::Windows => self.path.clone(),
@@ -90,6 +98,7 @@ impl Project {
     }
 
     /// Arguments for Windows Terminal.
+    #[cfg(windows)]
     fn terminal(&self, app: App, shell: &str) -> Vec<String> {
         let args: Vec<&str> = match &self.place {
             Place::Windows => {
@@ -103,13 +112,7 @@ impl Project {
                 let mut a = vec!["wsl.exe", "-d", name, "--cd", &self.path];
                 // The user's own shell, for its PATH, and it stays open afterwards. Without
                 // quotes, which Windows Terminal does not pass on.
-                let script = match app {
-                    App::Neovim => "$SHELL -lic nvim\\ . || true && exec $SHELL -l",
-                    App::Claude => "$SHELL -lic claude || true && exec $SHELL -l",
-                    App::Antigravity => "$SHELL -lic agy || true && exec $SHELL -l",
-                    _ => "exec $SHELL -l",
-                };
-                a.extend(["--exec", "sh", "-c", script]);
+                a.extend(["--exec", "sh", "-c", script(app)]);
                 a
             }
         };
@@ -117,7 +120,35 @@ impl Project {
         args.into_iter().map(|a| a.replace(';', "\\;")).collect()
     }
 
+    #[cfg(not(windows))]
+    pub fn open(&self, app: App) -> Result<(), String> {
+        if !Path::new(&self.path).is_dir() {
+            return Err(format!("{} is not there any more.", self.path));
+        }
+        let start = |program: &str, args: &[&str]| {
+            use std::os::unix::process::CommandExt;
+            // On its own, as the ring that starts it ends right away.
+            let mut c = Command::new(program);
+            c.args(args).current_dir(&self.path).process_group(0);
+            c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            c.spawn().map(drop).map_err(|e| format!("Cannot open {}: {e}", app.name()))
+        };
+        match app {
+            App::Folder => start("xdg-open", &[&self.path]),
+            App::Web => start("xdg-open", &[&self.page()?]),
+            _ => {
+                let wanted = std::env::var("TERMINAL").unwrap_or_default();
+                let known = TERMINALS.into_iter().filter(|t| on_path(t.0));
+                // The one chosen by the user first
+                let own = (!wanted.is_empty() && on_path(&wanted)).then_some((wanted.as_str(), "-e"));
+                let (program, run) = own.into_iter().chain(known).next().ok_or("No terminal was found.")?;
+                start(program, &[run, "sh", "-c", script(app)])
+            }
+        }
+    }
+
     /// Open it. Takes a moment, above all when WSL has to start.
+    #[cfg(windows)]
     pub fn open(&self, app: App) -> Result<(), String> {
         let failed = |e: std::io::Error| format!("Cannot open {}: {e}", app.name());
         if self.place == Place::Windows && !Path::new(&self.path).is_dir() {
@@ -145,20 +176,67 @@ impl Project {
     /// Its page on GitHub or a similar site.
     fn page(&self) -> Result<String, String> {
         let mut c = match &self.place {
-            Place::Windows => {
-                let mut c = wsl::hidden("git.exe");
-                c.args(["-C", &self.path]);
-                c
-            }
-            Place::Wsl(name) => {
+            Place::Wsl(name) if cfg!(windows) => {
                 let mut c = wsl::hidden("wsl.exe");
                 c.args(["-d", name, "--cd", &self.path, "--exec", "git"]);
+                c
+            }
+            _ => {
+                let mut c = wsl::hidden("git");
+                c.args(["-C", &self.path]);
                 c
             }
         };
         let out = c.args(["remote", "get-url", "origin"]).output().map_err(|e| format!("Cannot start git: {e}"))?;
         web(String::from_utf8_lossy(&out.stdout).trim())
             .ok_or_else(|| format!("{} has no address on GitHub or a similar site.", self.name()))
+    }
+}
+
+/// Path of a file to paste in code: the full one, and from the folder of its project if it
+/// is in one. With / everywhere, which Windows takes too and needs no escaping.
+pub fn paths(file: &Path, known: &[Known]) -> Option<(String, Option<String>)> {
+    let file = std::path::absolute(file).ok()?;
+    let own = Project::from_folder(&file)?;
+    let slashes = |p: &str| p.replace('\\', "/");
+    let full = if cfg!(windows) { slashes(&own.path) } else { own.path.clone() };
+    let below = |root: &Path| {
+        let rest = file.strip_prefix(root).ok()?.to_str()?;
+        Some(if cfg!(windows) { slashes(rest) } else { rest.into() })
+    };
+    let repository = file.ancestors().skip(1).find(|a| a.join(".git").exists()).and_then(below);
+    // A folder that was added without being a repository
+    let added = || {
+        let inside = |k: &&Known| k.project.place == own.place && Path::new(&own.path).starts_with(&k.project.path);
+        let root = known.iter().filter(inside).max_by_key(|k| k.project.path.len())?;
+        let rest = Path::new(&own.path).strip_prefix(&root.project.path).ok()?.to_str()?;
+        Some(if cfg!(windows) { slashes(rest) } else { rest.into() })
+    };
+    Some((full, repository.or_else(added)))
+}
+
+/// Terminals of Linux and what goes before the program to run, the user's choice first.
+#[cfg(not(windows))]
+const TERMINALS: [(&str, &str); 10] = [
+    ("x-terminal-emulator", "-e"),
+    ("ptyxis", "--"),
+    ("gnome-terminal", "--"),
+    ("kgx", "-e"),
+    ("konsole", "-e"),
+    ("xfce4-terminal", "-x"),
+    ("kitty", "-e"),
+    ("alacritty", "-e"),
+    ("foot", "-e"),
+    ("xterm", "-e"),
+];
+
+/// For sh: starts it in the user's own shell and leaves that open. Without quotes, see `terminal`.
+fn script(app: App) -> &'static str {
+    match app {
+        App::Neovim => "$SHELL -lic nvim\\ . || true && exec $SHELL -l",
+        App::Claude => "$SHELL -lic claude || true && exec $SHELL -l",
+        App::Antigravity => "$SHELL -lic agy || true && exec $SHELL -l",
+        _ => "exec $SHELL -l",
     }
 }
 
@@ -184,7 +262,9 @@ fn web(remote: &str) -> Option<String> {
 
 // -------------------------------------------------------------------- finding
 
+#[cfg(windows)]
 const DEPTH: usize = 5;
+#[cfg(windows)]
 const SKIP: [&str; 6] = ["AppData", "node_modules", "scoop", "target", "vendor", "venv"];
 
 type Found = Vec<(String, u64)>;
@@ -194,7 +274,9 @@ fn seconds(t: std::io::Result<SystemTime>) -> u64 {
 }
 
 /// Repositories below `folder`, but not those inside others.
+#[cfg(windows)]
 fn find(folder: &Path, depth: usize, out: &mut Found) {
+    use std::os::windows::fs::MetadataExt;
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for e in entries.flatten() {
         let Ok(m) = e.metadata() else { continue };
@@ -248,6 +330,7 @@ pub fn refresh(list: &List, running: bool) -> Vec<Known> {
         wsl::distributions(running).into_iter().filter_map(look).collect::<Vec<_>>()
     });
     let mut found = vec![];
+    #[cfg(windows)]
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let mut f = vec![];
         find(Path::new(&home), DEPTH, &mut f);
@@ -291,7 +374,13 @@ impl List {
     }
 
     pub fn of_user() -> Option<Self> {
-        Some(Self(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("fares").join("projects.txt")))
+        #[cfg(windows)]
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+        Some(Self(base.join("fares").join("projects.txt")))
     }
 
     pub fn load(&self) -> Vec<Known> {
@@ -389,6 +478,24 @@ mod tests {
     }
 
     #[test]
+    fn paths_for_code() {
+        let dir = std::env::temp_dir().join(format!("fares-paths-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shop/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        let full = |f: &str| dir.join(f).to_str().unwrap().replace('\\', "/");
+        let of = |f: &str, known: &[Known]| paths(&dir.join(f), known).unwrap();
+        assert_eq!(of("shop/web/img/a b.png", &[]), (full("shop/web/img/a b.png"), Some("web/img/a b.png".into())));
+        let added = Known { project: Project::from_folder(&dir.join("notes")).unwrap(), changed: 0, used: 0, added: true };
+        assert_eq!(of("notes/img/a.png", &[added.clone()]).1.unwrap(), "img/a.png");
+        // Not a folder whose name only starts the same
+        assert_eq!(of("notes2/a.png", &[added]).1, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        assert_eq!(paths(Path::new("\\\\wsl.localhost\\None\\home\\me\\a.png"), &[]).unwrap().0, "/home/me/a.png");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn folders_of_both_sides() {
         let p = Project::from_folder(Path::new(r"\\wsl.localhost\U\home\me\it")).unwrap();
         assert_eq!(p, ubuntu("/home/me/it"));
@@ -401,6 +508,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn finds_and_remembers() {
         let dir = std::env::temp_dir().join(format!("fares-projects-{}", std::process::id()));
         for d in ["a/.git", "a/inside/.git", "b/c/.git", "node_modules/x/.git", ".hidden/y/.git", "1/2/3/4/5/.git", "1/2/3/4/5b/6/.git"] {

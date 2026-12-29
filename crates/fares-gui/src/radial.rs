@@ -11,7 +11,8 @@ use eframe::egui::{
 
 use tool_code::projects::App;
 
-use crate::clipboard::{lines, paint_small, Clip};
+use crate::clip::{lines, paint_small, Clip};
+use crate::nav::{self, Nav, OwnKeys};
 use crate::theme::{circle_shadow, SURFACE};
 use crate::{PdfTool, Tool, VideoTool};
 
@@ -142,6 +143,11 @@ pub struct Item {
     kind: Kind,
 }
 
+/// Not on Linux yet
+const fn windows(kind: Kind) -> Kind {
+    if cfg!(windows) { kind } else { Kind::Soon }
+}
+
 const fn item(icon: Icon, label: &'static str, kind: Kind) -> Item {
     Item { icon, label, kind }
 }
@@ -152,9 +158,9 @@ fn items(ring: Ring) -> &'static [Item] {
             const {
                 &[
                     item(Icon::Image, "Image", Kind::Open(Ring::Image)),
-                    item(Icon::Video, "Video", Kind::Open(Ring::Video)),
-                    item(Icon::Pdf, "PDF", Kind::Open(Ring::Pdf)),
-                    item(Icon::Clipboard, "Clipboard", Kind::Open(Ring::Clipboard)),
+                    item(Icon::Video, "Video", windows(Kind::Open(Ring::Video))),
+                    item(Icon::Pdf, "PDF", windows(Kind::Open(Ring::Pdf))),
+                    item(Icon::Clipboard, "Clipboard", windows(Kind::Open(Ring::Clipboard))),
                     item(Icon::Code, "Code", Kind::Open(Ring::Code)),
                     item(Icon::Docs, "Docs", Kind::Soon),
                 ]
@@ -167,8 +173,8 @@ fn items(ring: Ring) -> &'static [Item] {
                     item(Icon::Resize, "Resize", Kind::Run(Action::Tool(Tool::Resize))),
                     item(Icon::Convert, "Convert", Kind::Run(Action::Tool(Tool::Convert))),
                     item(Icon::Draw, "Draw", Kind::Run(Action::Tool(Tool::Draw))),
-                    item(Icon::Screenshot, "Screenshot", Kind::Run(Action::Screenshot)),
-                    item(Icon::Color, "Color", Kind::Run(Action::Color)),
+                    item(Icon::Screenshot, "Screenshot", windows(Kind::Run(Action::Screenshot))),
+                    item(Icon::Color, "Color", windows(Kind::Run(Action::Color))),
                 ]
             }
         }
@@ -307,6 +313,13 @@ pub struct RadialMenu {
     pub projects: Vec<[String; 2]>,
     /// The one chosen
     project: usize,
+    /// Marked with the keyboard, until the mouse moves
+    selected: Option<Target>,
+    /// Show the numbers to press, once the keyboard was used.
+    numbers: bool,
+    pointer: Option<Vec2>,
+    opened_at: f64,
+    pub keys: OwnKeys,
 }
 
 /// Slices of the rings for things copied before and for projects.
@@ -326,6 +339,115 @@ impl RadialMenu {
             clips: vec![],
             projects: vec![],
             project: 0,
+            selected: None,
+            numbers: false,
+            pointer: None,
+            opened_at: now,
+            keys: [None; 6],
+        }
+    }
+
+    /// In one of our windows, with the keys the user chose.
+    pub fn in_window(root: Ring, now: f64, with_keys: bool) -> Self {
+        let mut menu = Self::new(root, now);
+        // Tests must not depend on the settings of whoever runs them.
+        #[cfg(not(test))]
+        {
+            menu.keys = crate::shortcut::Shortcuts::load().ring;
+        }
+        if with_keys {
+            menu.use_keys();
+        }
+        menu
+    }
+
+    /// Mark the first slice, as it was opened with the keyboard.
+    pub fn use_keys(&mut self) {
+        self.numbers = true;
+        self.selected = Some(self.first());
+    }
+
+    pub fn uses_keys(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    fn usable(&self, i: usize) -> bool {
+        match items(self.ring)[i].kind {
+            Kind::Soon => false,
+            Kind::Run(Action::Clip(n)) => n < self.clips.len(),
+            Kind::Project(n) => n < self.projects.len(),
+            _ => true,
+        }
+    }
+
+    fn first(&self) -> Target {
+        (0..items(self.ring).len()).find(|&i| self.usable(i)).map_or(Target::Hub, Target::Slice)
+    }
+
+    /// A key was pressed. Unlike clicks this also counts while the ring changes, so
+    /// that several can be pressed quickly one after the other.
+    pub fn press(&mut self, key: Nav, now: f64) -> Outcome {
+        if self.is_closing() {
+            return Outcome::None;
+        }
+        self.numbers = true;
+        let n = items(self.ring).len();
+        match key {
+            Nav::Number(i) if i < n && self.usable(i) => {
+                self.selected = Some(Target::Slice(i));
+                return self.choose(Target::Slice(i), now);
+            }
+            Nav::Number(_) => {}
+            Nav::Choose => match self.selected {
+                Some(target) => return self.choose(target, now),
+                None => self.selected = Some(self.first()),
+            },
+            Nav::Back => {
+                self.selected.get_or_insert(Target::Hub);
+                return self.back(now);
+            }
+            Nav::Next | Nav::Previous => {
+                let forward = key == Nav::Next;
+                let from = match self.selected {
+                    Some(Target::Slice(i)) => i,
+                    _ if forward => n - 1,
+                    _ => 0,
+                };
+                let at = |k: usize| if forward { (from + k) % n } else { (from + n - k) % n };
+                self.selected = (1..=n).map(at).find(|&i| self.usable(i)).map(Target::Slice).or(self.selected);
+            }
+            Nav::Up => self.towards(vec2(0.0, -1.0)),
+            Nav::Down => self.towards(vec2(0.0, 1.0)),
+            Nav::Left => self.towards(vec2(-1.0, 0.0)),
+            Nav::Right => self.towards(vec2(1.0, 0.0)),
+        }
+        Outcome::None
+    }
+
+    /// Mark what is closest in this direction. The center is one step on the way.
+    fn towards(&mut self, direction: Vec2) {
+        let place = |t: Target| match t {
+            Target::Hub => Vec2::ZERO,
+            Target::Slice(i) => Vec2::angled(angle(self.ring, i)) * LABEL,
+        };
+        let from = self.selected.map_or(Vec2::ZERO, place);
+        let slices = (0..items(self.ring).len()).filter(|&i| self.usable(i)).map(Target::Slice);
+        let mut best: Option<(f32, Target)> = None;
+        for t in slices.chain([Target::Hub]) {
+            let way = place(t) - from;
+            let along = way.dot(direction);
+            if along < 1.0 {
+                continue;
+            }
+            let aside = (way - direction * along).length();
+            // Slices are more useful than the center.
+            let far = along + aside + if t == Target::Hub { 20.0 } else { 0.0 };
+            if best.is_none_or(|b| far < b.0 - 0.1) {
+                best = Some((far, t));
+            }
+        }
+        if let Some((_, t)) = best {
+            self.selected = Some(t);
         }
     }
 
@@ -333,6 +455,9 @@ impl RadialMenu {
     /// one chosen, for the ring that opens it.
     pub fn start_at(&mut self, ring: Ring, project: usize) {
         (self.ring, self.project) = (ring, project);
+        if self.selected.is_some() {
+            self.selected = Some(self.first());
+        }
     }
 
     pub fn place(&self) -> (Ring, usize) {
@@ -353,7 +478,21 @@ impl RadialMenu {
 
     fn go(&mut self, ring: Ring, deeper: bool, now: f64) {
         self.previous = Some((self.ring, deeper));
-        self.ring = ring;
+        let from = std::mem::replace(&mut self.ring, ring);
+        if self.selected.is_some() {
+            // Coming back, what was opened is marked again.
+            let leads = |k: Kind| match k {
+                Kind::Open(r) => r == from,
+                Kind::Project(n) => from == Ring::Project && n == self.project,
+                _ => false,
+            };
+            let opened = items(ring).iter().position(|it| leads(it.kind)).filter(|_| !deeper);
+            self.selected = Some(match opened {
+                Some(i) => Target::Slice(i),
+                None if from == Ring::App => Target::Hub,
+                None => self.first(),
+            });
+        }
         self.changed_at = now;
         self.previous_glow = std::mem::take(&mut self.glow);
     }
@@ -422,25 +561,45 @@ impl RadialMenu {
         let target = pointer.and_then(|p| self.target_at(p));
 
         if clicked {
+            self.selected = None;
             return match target {
-                Some(Target::Hub) => self.hub(now),
-                Some(Target::Slice(i)) => match items(self.ring)[i].kind {
-                    Kind::Open(_) | Kind::Project(_) => {
-                        self.deeper(i, now);
-                        Outcome::None
-                    }
-                    Kind::Run(Action::Project(_, app)) => Outcome::Chosen(Action::Project(self.project, app)),
-                    // Nothing there yet
-                    Kind::Run(Action::Clip(n)) if n >= self.clips.len() => Outcome::None,
-                    Kind::Run(action) => Outcome::Chosen(action),
-                    Kind::Soon => Outcome::None,
-                },
+                Some(target) => self.choose(target, now),
                 None if pointer.is_some_and(|p| p.length() > DISC) => Outcome::Dismissed,
                 None => Outcome::None,
             };
         }
 
         Outcome::None
+    }
+
+    fn choose(&mut self, target: Target, now: f64) -> Outcome {
+        let Target::Slice(i) = target else { return self.hub(now) };
+        if !self.usable(i) {
+            return Outcome::None;
+        }
+        match items(self.ring)[i].kind {
+            Kind::Open(_) | Kind::Project(_) => {
+                self.deeper(i, now);
+                Outcome::None
+            }
+            Kind::Run(Action::Project(_, app)) => Outcome::Chosen(Action::Project(self.project, app)),
+            Kind::Run(action) => Outcome::Chosen(action),
+            Kind::Soon => Outcome::None,
+        }
+    }
+
+    /// Moving the mouse takes over from the keyboard. Not right after opening, when the
+    /// window has just appeared below a mouse that stands still.
+    fn follow_mouse(&mut self, now: f64, pointer: Option<Vec2>) {
+        let moved = self.pointer.zip(pointer).is_some_and(|(a, b)| (a - b).length() > 2.0);
+        if now - self.opened_at < TRANSITION {
+            self.pointer = pointer;
+        } else if moved || self.pointer.is_none() {
+            if moved {
+                self.selected = None;
+            }
+            self.pointer = pointer;
+        }
     }
 
     /// Handle input and paint.
@@ -452,7 +611,16 @@ impl RadialMenu {
                 i.pointer.primary_released(),
             )
         });
-        let outcome = self.step(now, pointer, clicked);
+        self.follow_mouse(now, pointer);
+        let mut outcome = self.step(now, pointer, clicked);
+        // The key that opened it is not for the ring.
+        if now > self.opened_at {
+            for key in nav::pressed(ui.ctx(), &self.keys) {
+                if outcome == Outcome::None {
+                    outcome = self.press(key, now);
+                }
+            }
+        }
         self.paint(ui.painter(), center, now, pointer);
         ui.ctx().request_repaint();
         outcome
@@ -468,7 +636,7 @@ impl RadialMenu {
         // Smooth hover highlight, independent of frame rate.
         let dt = (now - self.last_time).clamp(0.0, 0.1) as f32;
         self.last_time = now;
-        let hovered = pointer.and_then(|v| self.target_at(v)).filter(|_| t >= 1.0);
+        let hovered = self.selected.or_else(|| pointer.and_then(|v| self.target_at(v)).filter(|_| t >= 1.0));
         for (i, glow) in self.glow.iter_mut().enumerate() {
             let goal = f32::from(u8::from(hovered == Some(Target::Slice(i))));
             *glow += (goal - *glow) * (1.0 - (-18.0 * dt).exp());
@@ -481,7 +649,7 @@ impl RadialMenu {
         let shrunk = full - (full - HUB) * e;
         let bottom = if self.previous.is_none() { grown } else { full };
         circle_shadow(p, c, bottom, 24.0, 0.45 * fade * (bottom / DISC));
-        let own = Own { clips: &self.clips, projects: &self.projects };
+        let own = Own { clips: &self.clips, projects: &self.projects, numbers: self.numbers };
         match self.previous.filter(|_| t < 1.0) {
             None => paint_ring(p, c, self.ring, bottom, fade, &self.glow, own),
             Some((old, true)) => {
@@ -550,6 +718,12 @@ fn paint_ring(p: &Painter, c: Pos2, ring: Ring, radius: f32, alpha: f32, glow: &
         let label_ink = if soon { SOFT_TEXT } else { lerp_color(TEXT, ACCENT_TEXT, hot) }.gamma_multiply(text);
         let icon_ink = if soon { SOFT_TEXT } else { lerp_color(TEXT, ACCENT_TEXT, hot) }.gamma_multiply(text);
         let pos = c + Vec2::angled(middle) * LABEL * k;
+        if own.numbers && !soon && !matches!(clip, Some(None)) {
+            // In the corner of the tile, clear of any label
+            let at = c + Vec2::angled(middle - half + 24.0 / 129.0) * 129.0 * k;
+            let color = lerp_color(SOFT_TEXT, ACCENT_TEXT, hot).gamma_multiply(text);
+            p.text(at, Align2::CENTER_CENTER, i + 1, FontId::proportional(11.0), color);
+        }
         if let Some(clip) = clip {
             match clip {
                 Some(Shown::Clip(clip)) => paint_small(p, pos, CLIP_ROOM, clip, label_ink, text),
@@ -581,6 +755,7 @@ fn paint_ring(p: &Painter, c: Pos2, ring: Ring, radius: f32, alpha: f32, glow: &
 struct Own<'a> {
     clips: &'a [Clip],
     projects: &'a [[String; 2]],
+    numbers: bool,
 }
 
 enum Shown<'a> {
@@ -1148,6 +1323,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn copied_things_can_be_chosen() {
         let mut m = ready();
         m.clips = vec![Clip::Text("new".into()), Clip::Text("old".into())];
@@ -1177,6 +1353,91 @@ mod tests {
         assert_eq!(m.step(8.0, Some(claude), true), Outcome::Chosen(Action::Project(1, App::Claude)));
         m.step(9.0, Some(Vec2::ZERO), true);
         assert_eq!(m.ring, Ring::Projects);
+    }
+
+    #[test]
+    fn arrows_reach_everything() {
+        for ring in ALL {
+            let start = || {
+                let mut m = RadialMenu::new(ring, 0.0);
+                m.clips = vec![Clip::Text("a".into()); RECENT];
+                m.projects = vec![Default::default(); RECENT];
+                m.use_keys();
+                m
+            };
+            let arrows = [Nav::Up, Nav::Down, Nav::Left, Nav::Right];
+            let mut seen = vec![start().selected];
+            let mut next = 0;
+            while let Some(&from) = seen.get(next) {
+                next += 1;
+                for key in arrows {
+                    let mut m = start();
+                    m.selected = from;
+                    m.press(key, 1.0);
+                    if !seen.contains(&m.selected) {
+                        seen.push(m.selected);
+                    }
+                }
+            }
+            let usable = (0..items(ring).len()).filter(|&i| start().usable(i)).count();
+            assert_eq!(seen.len(), usable + 1, "{ring:?}: {seen:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn arrows_go_where_they_point() {
+        let mut m = ready();
+        m.use_keys();
+        let slice = |label: &str| Some(Target::Slice(items(Ring::Main).iter().position(|i| i.label == label).unwrap()));
+        assert_eq!(m.selected, slice("Image"));
+        for (key, label) in [(Nav::Right, "Video"), (Nav::Down, "PDF"), (Nav::Left, "Clipboard"), (Nav::Left, "Code")] {
+            m.press(key, 1.0);
+            assert_eq!(m.selected, slice(label), "{key:?}");
+        }
+        m.press(Nav::Next, 1.0);
+        assert_eq!(m.selected, slice("Image"), "Docs is not there yet");
+        m.press(Nav::Previous, 1.0);
+        assert_eq!(m.selected, slice("Code"));
+        // Nothing to choose above it, so to the center
+        m.press(Nav::Up, 1.0);
+        assert_eq!(m.selected, Some(Target::Hub));
+    }
+
+    #[test]
+    fn numbers_work_without_waiting() {
+        let mut m = ready();
+        m.use_keys();
+        assert_eq!(m.press(Nav::Number(0), 1.0), Outcome::None);
+        assert_eq!(m.press(Nav::Number(3), 1.01), Outcome::Chosen(Action::Tool(Tool::Draw)));
+        assert_eq!(m.press(Nav::Number(7), 1.02), Outcome::None, "there is no eighth");
+        // Back again, where it came from is marked, and once more leaves.
+        m.press(Nav::Back, 1.1);
+        m.press(Nav::Number(4), 1.2);
+        m.press(Nav::Number(2), 1.3);
+        assert_eq!(m.ring, Ring::Generate);
+        m.press(Nav::Back, 1.4);
+        assert_eq!((m.ring, m.selected), (Ring::Code, Some(Target::Slice(2))));
+        m.press(Nav::Back, 1.5);
+        assert_eq!(m.press(Nav::Back, 1.6), Outcome::Dismissed);
+        // Without a mark the first key only shows it.
+        let mut m = ready();
+        assert_eq!(m.press(Nav::Choose, 1.0), Outcome::None);
+        assert_eq!((m.ring, m.selected), (Ring::Main, Some(Target::Slice(0))));
+        m.press(Nav::Choose, 1.1);
+        assert_eq!(m.ring, Ring::Image);
+    }
+
+    #[test]
+    fn a_mouse_that_stands_still_does_not_disturb_the_keys() {
+        let mut m = RadialMenu::new(Ring::Main, 0.0);
+        m.use_keys();
+        m.follow_mouse(0.0, Some(vec2(900.0, 0.0)));
+        m.follow_mouse(0.1, Some(vec2(20.0, 20.0)));
+        m.follow_mouse(1.0, Some(vec2(20.5, 20.0)));
+        assert!(m.selected.is_some());
+        m.follow_mouse(1.1, Some(vec2(28.0, 20.0)));
+        assert!(m.selected.is_none());
     }
 
     #[test]

@@ -5,16 +5,17 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Area, Color32, ColorImage, CursorIcon, DragValue, FontId, Id, Key,
-    Order, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui,
+    Modifiers, Order, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Ui,
     Vec2, ViewportCommand,
 };
 use tool_image::{unused_output, ImageConverter, ImageFormat};
 
+use crate::copy_path::{self, CopyPath};
 use crate::draw::{self, Marks};
 use crate::geometry::{drag_crop, drag_resize, fit_ratio, match_ratio, Grab, PixelRect};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
 use crate::theme::{self, circle_shadow, shadow, INK, SURFACE};
-use crate::window::{self, choose_output, pill, same_file, Toast, BAR, MARGIN};
+use crate::window::{self, arrow, choose_output, cycle, number, pill, same_file, Toast, BAR, MARGIN};
 use crate::Tool;
 
 const MAX_PIXELS: u32 = 16384;
@@ -67,6 +68,8 @@ struct Drag {
 struct Popup {
     pos: Pos2,
     pivot: Align2,
+    /// Opened with the keyboard: start typing in the first field.
+    type_now: bool,
 }
 
 struct Editor {
@@ -86,9 +89,15 @@ struct Editor {
     window_fitted: bool,
     /// Enter was pressed: open the "Save as" window after this frame.
     ask_where: bool,
+    /// E was pressed: open the exact values when the corners are known.
+    ask_values: bool,
     marks: Marks,
     /// Unsaved screenshot, deleted at the end.
     temp: Option<PathBuf>,
+    copy_path: CopyPath,
+    /// Instead of the clipboard of whoever runs the tests
+    #[cfg(test)]
+    copied: Option<String>,
 }
 
 impl Drop for Editor {
@@ -119,19 +128,23 @@ impl Editor {
             toast: Toast::default(),
             window_fitted: false,
             ask_where: false,
+            ask_values: false,
             marks: Marks::new(),
             temp: None,
+            copy_path: CopyPath::load(),
+            #[cfg(test)]
+            copied: None,
         };
         if let Some(path) = file {
             if app.load(ctx, path) {
                 if tool.is_none() {
-                    app.menu = Some(RadialMenu::new(Ring::Edit, 0.0));
+                    app.menu = Some(RadialMenu::in_window(Ring::Edit, 0.0, true));
                 }
                 let first = match app.tool {
                     Tool::Draw => "Drag to draw",
                     _ => "Click a corner for exact values",
                 };
-                app.say(ctx, true, format!("{first}  ·  Right-click for tools  ·  Enter to save as"));
+                app.say(ctx, true, format!("{first}  ·  Right-click for tools  ·  F1 for keys"));
             }
         }
         app
@@ -231,8 +244,41 @@ impl Editor {
                 out
             }
         };
-        if self.save(ctx, out).is_some() {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if let Some(path) = self.save(ctx, out) {
+            match self.copy(self.copy_path, &path) {
+                Err(e) => self.say(ctx, false, format!("Saved, but: {e}")),
+                Ok(_) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            }
+        }
+    }
+
+    /// Copy the path of `file`. Returns the copied text, if any.
+    fn copy(&mut self, what: CopyPath, file: &Path) -> Result<Option<String>, String> {
+        let Some(text) = what.text(file) else { return Ok(None) };
+        #[cfg(test)]
+        {
+            self.copied = Some(text.clone());
+        }
+        #[cfg(not(test))]
+        copy_path::put(&text)?;
+        Ok(Some(text))
+    }
+
+    /// Copy where the open image is.
+    fn copy_now(&mut self, ctx: &egui::Context, what: CopyPath) {
+        let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) else { return };
+        if self.temp.as_ref() == Some(&path) {
+            return self.say(ctx, false, "Save the screenshot first, then it has a path.");
+        }
+        match self.copy(what, &path) {
+            Ok(text) => self.say(ctx, true, format!("Copied  {}", text.unwrap_or_default())),
+            Err(e) => self.say(ctx, false, e),
+        }
+    }
+
+    fn remember_copy_path(&mut self, ctx: &egui::Context) {
+        if let Err(e) = self.copy_path.save() {
+            self.say(ctx, false, format!("Cannot remember this choice: {e}"));
         }
     }
 
@@ -289,7 +335,7 @@ impl eframe::App for Editor {
 
 impl Editor {
     fn frame(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if window::escape(ctx, false) && self.menu.take().is_none() && self.popup.take().is_none() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -298,7 +344,21 @@ impl Editor {
             self.window_fitted = window::fit(ctx, l.size, panel);
         }
         // While a number is being typed, Enter only confirms that number.
-        let enter = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Enter));
+        let (mut enter, mut save) = (false, false);
+        if self.menu.is_none() && self.loaded.is_some() {
+            for (key, m) in window::pressed(ctx) {
+                match key {
+                    Key::Enter => enter = true,
+                    Key::S if m.command => save = true,
+                    _ => self.key(ctx, key, m),
+                }
+            }
+            // The system's Ctrl+C arrives as this instead of as a key.
+            if !ctx.wants_keyboard_input() && ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
+                let full = ctx.input(|i| i.modifiers.shift);
+                self.copy_now(ctx, if full { CopyPath::Full } else { CopyPath::Relative });
+            }
+        }
 
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
             self.menu = None;
@@ -330,13 +390,22 @@ impl Editor {
 
         if self.menu.is_none() && self.loaded.is_some() {
             self.show_popup(ctx);
-            if self.show_save_button(ctx) {
+            if copy_path::choice(ctx, &mut self.copy_path) {
+                self.remember_copy_path(ctx);
+            }
+            if self.show_save_button(ctx) || save {
                 let saved = self.suggested_output().and_then(|out| self.save(ctx, out));
                 // Continue on the result, so crop + resize can be chained.
                 if let Some(path) = saved {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let copied = self.copy(self.copy_path, &path);
+                    let folder = path.parent().unwrap_or(&path).display().to_string();
                     if self.load(ctx, path) {
-                        self.say(ctx, true, format!("Saved {name}"));
+                        match copied {
+                            Ok(None) => self.say(ctx, true, format!("Saved {name}\nin {folder}")),
+                            Ok(Some(text)) => self.say(ctx, true, format!("Saved {name}\nin {folder}\n\nCopied  {text}")),
+                            Err(e) => self.say(ctx, false, format!("Saved {name}, but: {e}")),
+                        }
                     }
                 }
             } else if enter {
@@ -346,6 +415,143 @@ impl Editor {
         // Never cover what the user is working on.
         let busy = self.popup.is_some() || self.drag.is_some() || self.marks.dragging();
         self.toast.show(ctx, busy);
+        window::help(ctx, self.help());
+    }
+
+    fn help(&self) -> &'static [(&'static str, &'static str)] {
+        match self.tool {
+            Tool::Crop => &[
+                ("Shift + arrows", "Size of the area"),
+                ("Arrows", "Move it"),
+                ("+ Ctrl", "By one pixel"),
+                ("R", "Next ratio (Shift: previous)"),
+                ("E", "Type exact values"),
+                ("F", "Next format"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+                ("Y", "Path to copy after saving"),
+                ("Ctrl + C", "Copy the path now (Shift: full)"),
+            ],
+            Tool::Resize => &[
+                ("Arrows", "Larger or smaller"),
+                ("+ Ctrl", "By one pixel"),
+                ("P", "Keep the proportions or not"),
+                ("E", "Type exact values"),
+                ("F", "Next format"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+                ("Y", "Path to copy after saving"),
+                ("Ctrl + C", "Copy the path now (Shift: full)"),
+            ],
+            Tool::Convert => &[
+                ("Left, Right", "Format"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+                ("Y", "Path to copy after saving"),
+                ("Ctrl + C", "Copy the path now (Shift: full)"),
+            ],
+            Tool::Draw => &[
+                ("1  2  3", "Rectangle, circle, arrow"),
+                ("Space", "Put it in the middle"),
+                ("Arrows", "Move it"),
+                ("Shift + arrows", "Size, or tip of the arrow"),
+                ("+ Ctrl", "By one pixel"),
+                ("N", "Select the next one"),
+                ("C  W  B", "Color, width, filled or not"),
+                ("Del, Ctrl + Z", "Delete, undo"),
+                ("F", "Next format"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+                ("Y", "Path to copy after saving"),
+                ("Ctrl + C", "Copy the path now (Shift: full)"),
+            ],
+        }
+    }
+
+    /// Everything the mouse can do.
+    fn key(&mut self, ctx: &egui::Context, key: Key, m: Modifiers) {
+        let Some(size) = self.loaded.as_ref().map(|l| l.size) else { return };
+        let now = ctx.input(|i| i.time);
+        match key {
+            Key::T => {
+                self.popup = None;
+                self.menu_pos = None;
+                self.menu = Some(RadialMenu::in_window(Ring::Edit, now, true));
+                return;
+            }
+            Key::Y => {
+                self.copy_path = cycle(&CopyPath::ALL, self.copy_path, m.shift);
+                return self.remember_copy_path(ctx);
+            }
+            Key::F => return self.format = cycle(&ImageFormat::ALL, self.format, m.shift),
+            _ => {}
+        }
+        let way = arrow(key);
+        let step = |side: u32| if m.command { 1 } else { (side / 50).max(1) } as i64;
+        match self.tool {
+            Tool::Crop => {
+                if let Some([x, y]) = way {
+                    let (x, y) = (x as i64 * step(size[0]), y as i64 * step(size[1]));
+                    self.move_crop(ctx, x, y, m.shift);
+                } else if key == Key::R {
+                    self.set_ratio(cycle(&RATIOS.map(|r| r.1), self.ratio, m.shift));
+                }
+            }
+            Tool::Resize => {
+                if let Some([x, y]) = way {
+                    let i = usize::from(y != 0);
+                    let new = self.size[i] as i64 + (x + y) as i64 * step(self.size[i]);
+                    self.size[i] = new.clamp(1, MAX_PIXELS as i64) as u32;
+                    if self.keep_ratio {
+                        self.size[1 - i] = scaled(self.size[i], size[1 - i], size[i]);
+                    }
+                } else if key == Key::P {
+                    self.keep_ratio = !self.keep_ratio;
+                    if self.keep_ratio {
+                        self.size[1] = scaled(self.size[0], size[1], size[0]);
+                    }
+                    let text = if self.keep_ratio { "Proportions are kept" } else { "Width and height are separate" };
+                    self.say(ctx, true, text);
+                }
+            }
+            Tool::Convert => match way {
+                Some([x, 0]) => self.format = cycle(&ImageFormat::ALL, self.format, x < 0),
+                _ => return,
+            },
+            Tool::Draw => return self.marks.key(key, m, now),
+        }
+        if key == Key::E && self.tool != Tool::Convert {
+            self.ask_values = true;
+        }
+    }
+
+    /// Move the area to keep, or with `resize` its lower right corner.
+    fn move_crop(&mut self, ctx: &egui::Context, x: i64, y: i64, resize: bool) {
+        let Some([iw, ih]) = self.loaded.as_ref().map(|l| l.size) else { return };
+        let add = |v: u32, by: i64, min: u32, max: u32| (v as i64 + by).clamp(min as i64, max as i64) as u32;
+        let c = &mut self.crop;
+        if !resize {
+            if [c.w, c.h] == [iw, ih] {
+                return self.say(ctx, true, "Shift + arrows make the area smaller first");
+            }
+            (c.x, c.y) = (add(c.x, x, 0, iw - c.w), add(c.y, y, 0, ih - c.h));
+        } else if let Some(r) = self.ratio {
+            (c.w, c.h) = (add(c.w, x, 1, iw), add(c.h, y, 1, ih));
+            *c = match_ratio(*c, r, x != 0, [iw, ih]);
+        } else {
+            (c.w, c.h) = (add(c.w, x, 1, iw - c.x), add(c.h, y, 1, ih - c.y));
+        }
+    }
+
+    fn set_ratio(&mut self, ratio: Option<(u32, u32)>) {
+        self.ratio = ratio;
+        if let Some(r) = ratio {
+            self.crop = fit_ratio(self.crop, r);
+        }
     }
 
     /// Draw the image and handle dragging, corner clicks and right-click.
@@ -396,7 +602,7 @@ impl Editor {
             return;
         }
 
-        let resp = ui.interact(canvas, Id::new("canvas"), Sense::click_and_drag());
+        let resp = ui.interact(canvas, Id::new("canvas"), window::CLICK_AND_DRAG);
         let handles = self.handles();
         let handle_at = |p: Pos2| {
             handles
@@ -417,7 +623,7 @@ impl Editor {
         if resp.secondary_clicked() {
             self.popup = None;
             self.menu_pos = resp.interact_pointer_pos();
-            self.menu = Some(RadialMenu::new(Ring::Edit, ui.input(|i| i.time)));
+            self.menu = Some(RadialMenu::in_window(Ring::Edit, ui.input(|i| i.time), false));
             return;
         }
         if self.tool == Tool::Draw {
@@ -455,10 +661,10 @@ impl Editor {
                 .interact_pointer_pos()
                 .and_then(handle_at)
                 .filter(|h| CORNERS.contains(h));
-            self.popup = corner.map(|h| {
-                let inward = vec2(-h.0 as f32, -h.1 as f32) * 16.0;
-                Popup { pos: handle_pos(selection, h) + inward, pivot: pivot(h) }
-            });
+            self.popup = corner.map(|h| popup_at(selection, h, false));
+        }
+        if std::mem::take(&mut self.ask_values) {
+            self.popup = Some(popup_at(selection, (-1, -1), true));
         }
         let grab = self.drag.as_ref().map(|d| d.grab);
         if let Some(grab) = grab.or_else(|| resp.hover_pos().and_then(grab_at)) {
@@ -507,9 +713,11 @@ impl Editor {
     }
 
     fn show_popup(&mut self, ctx: &egui::Context) {
-        let (Some(popup), Some(l)) = (&self.popup, &self.loaded) else { return };
+        let (Some(popup), Some(l)) = (&mut self.popup, &self.loaded) else { return };
+        let type_now = std::mem::take(&mut popup.type_now);
         let [iw, ih] = l.size;
         Area::new(Id::new("values"))
+            .sense(window::CLICK)
             .order(Order::Foreground)
             .pivot(popup.pivot)
             .fixed_pos(popup.pos)
@@ -517,8 +725,8 @@ impl Editor {
                 theme::panel().show(ui, |ui| {
                     ui.set_max_width(250.0);
                     match self.tool {
-                        Tool::Crop => self.crop_fields(ui, iw, ih),
-                        Tool::Resize => self.resize_fields(ui, iw, ih),
+                        Tool::Crop => self.crop_fields(ui, iw, ih, type_now),
+                        Tool::Resize => self.resize_fields(ui, iw, ih, type_now),
                         Tool::Convert | Tool::Draw => {}
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -530,25 +738,25 @@ impl Editor {
             });
     }
 
-    fn crop_fields(&mut self, ui: &mut Ui, iw: u32, ih: u32) {
+    fn crop_fields(&mut self, ui: &mut Ui, iw: u32, ih: u32, type_now: bool) {
         let ratio = self.ratio;
         let c = &mut self.crop;
         egui::Grid::new("crop").num_columns(4).show(ui, |ui| {
             ui.label("X");
             // With a ratio, moving must not squeeze the size.
             let (max_x, max_y) = if ratio.is_some() { (iw - c.w, ih - c.h) } else { (iw - 1, ih - 1) };
-            ui.add(DragValue::new(&mut c.x).range(0..=max_x));
+            number(ui, DragValue::new(&mut c.x).range(0..=max_x), false);
             ui.label("Y");
-            ui.add(DragValue::new(&mut c.y).range(0..=max_y));
+            number(ui, DragValue::new(&mut c.y).range(0..=max_y), false);
             ui.end_row();
             c.w = c.w.min(iw - c.x);
             c.h = c.h.min(ih - c.y);
             // With a ratio, the area moves to make room for a larger size.
             let (max_w, max_h) = if ratio.is_some() { (iw, ih) } else { (iw - c.x, ih - c.y) };
             ui.label("Width");
-            let w = ui.add(DragValue::new(&mut c.w).range(1..=max_w)).changed();
+            let w = number(ui, DragValue::new(&mut c.w).range(1..=max_w), type_now).changed();
             ui.label("Height");
-            let h = ui.add(DragValue::new(&mut c.h).range(1..=max_h)).changed();
+            let h = number(ui, DragValue::new(&mut c.h).range(1..=max_h), false).changed();
             ui.end_row();
             if let (Some(r), true) = (ratio, w || h) {
                 *c = match_ratio(*c, r, w, [iw, ih]);
@@ -557,29 +765,22 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             for (label, ratio) in RATIOS {
                 if ui.selectable_label(self.ratio == ratio, label).clicked() {
-                    self.ratio = ratio;
-                    if let Some(r) = ratio {
-                        self.crop = fit_ratio(self.crop, r);
-                    }
+                    self.set_ratio(ratio);
                 }
             }
         });
         ui.separator();
     }
 
-    fn resize_fields(&mut self, ui: &mut Ui, iw: u32, ih: u32) {
-        let scaled = |v: u32, num: u32, den: u32| {
-            let v = (v as f64 * num as f64 / den as f64).round() as u32;
-            v.clamp(1, MAX_PIXELS)
-        };
+    fn resize_fields(&mut self, ui: &mut Ui, iw: u32, ih: u32, type_now: bool) {
         ui.horizontal(|ui| {
             let [w, h] = &mut self.size;
             ui.label("Width");
-            if ui.add(DragValue::new(w).range(1..=MAX_PIXELS)).changed() && self.keep_ratio {
+            if number(ui, DragValue::new(w).range(1..=MAX_PIXELS), type_now).changed() && self.keep_ratio {
                 *h = scaled(*w, ih, iw);
             }
             ui.label("Height");
-            if ui.add(DragValue::new(h).range(1..=MAX_PIXELS)).changed() && self.keep_ratio {
+            if number(ui, DragValue::new(h).range(1..=MAX_PIXELS), false).changed() && self.keep_ratio {
                 *w = scaled(*h, iw, ih);
             }
         });
@@ -611,6 +812,7 @@ impl Editor {
             return false;
         }
         Area::new(Id::new("save"))
+            .sense(window::CLICK)
             .order(Order::Middle)
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -MARGIN - 14.0))
             .show(ctx, |ui| {
@@ -635,6 +837,16 @@ impl Editor {
             })
             .inner
     }
+}
+
+fn popup_at(selection: Rect, h: (i8, i8), type_now: bool) -> Popup {
+    let inward = vec2(-h.0 as f32, -h.1 as f32) * 16.0;
+    Popup { pos: handle_pos(selection, h) + inward, pivot: pivot(h), type_now }
+}
+
+fn scaled(v: u32, num: u32, den: u32) -> u32 {
+    let v = (v as f64 * num as f64 / den as f64).round() as u32;
+    v.clamp(1, MAX_PIXELS)
 }
 
 fn handle_pos(r: Rect, (sx, sy): (i8, i8)) -> Pos2 {
@@ -1054,6 +1266,162 @@ mod tests {
         d.click(d.image().center() + Vec2::angled(0.5) * 95.0);
         assert!(d.editor.menu.is_none());
         assert_eq!(d.editor.tool, Tool::Resize);
+    }
+
+    const SHIFT: Modifiers = Modifiers::SHIFT;
+    const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+
+    #[test]
+    fn crop_with_the_keyboard_only() {
+        let mut d = Driver::new("cropkeys", Tool::Crop);
+        d.key(Key::ArrowRight);
+        assert_eq!(d.editor.crop.x, 0, "there is no room to move yet");
+        for _ in 0..10 {
+            d.key_with(Key::ArrowLeft, SHIFT);
+        }
+        d.key_with(Key::ArrowUp, SHIFT | CTRL);
+        d.key(Key::ArrowRight);
+        d.key_with(Key::ArrowDown, CTRL);
+        assert_eq!(d.editor.crop, PixelRect { x: 15, y: 1, w: 630, h: 1311 });
+        // Exact values: the width comes first, and Tab goes on to the height.
+        d.key(Key::E);
+        d.settle();
+        assert!(d.ctx.wants_keyboard_input());
+        d.send(vec![Event::Text("300".into())]);
+        d.key(Key::Tab);
+        d.settle();
+        d.send(vec![Event::Text("200".into())]);
+        d.key(Key::Enter);
+        d.settle();
+        assert_eq!((d.editor.crop.w, d.editor.crop.h), (300, 200));
+        // Esc leaves the field, the values, and then the window.
+        d.key(Key::E);
+        d.settle();
+        d.key(Key::Escape);
+        assert!(d.editor.popup.is_some() && !d.closed());
+        d.key(Key::Escape);
+        assert!(d.editor.popup.is_none() && !d.closed());
+        d.key(Key::R);
+        assert_eq!(d.editor.ratio, Some((1, 1)));
+        assert_eq!((d.editor.crop.w, d.editor.crop.h), (200, 200));
+        d.key_with(Key::ArrowRight, SHIFT);
+        assert_eq!((d.editor.crop.w, d.editor.crop.h), (215, 215));
+        d.key(Key::F);
+        d.shortcut(Key::S);
+        assert_eq!(d.saved("a_cropped.jpg"), [215, 215]);
+        d.key(Key::Escape);
+        assert!(d.closed());
+    }
+
+    #[test]
+    fn resize_and_other_tools_with_the_keyboard_only() {
+        let mut d = Driver::new("resizekeys", Tool::Crop);
+        // T opens the ring, 2 is Resize.
+        d.key(Key::T);
+        d.key(Key::Num2);
+        assert!(d.editor.menu.is_none() && d.editor.tool == Tool::Resize);
+        d.key(Key::ArrowLeft);
+        assert_eq!(d.editor.size, [765, 1287]);
+        d.key(Key::P);
+        d.key_with(Key::ArrowDown, CTRL);
+        assert_eq!(d.editor.size, [765, 1288]);
+        // Choosing with Enter does not also save.
+        d.key(Key::T);
+        d.key(Key::ArrowDown);
+        d.key(Key::ArrowDown);
+        d.key(Key::Enter);
+        assert_eq!((d.editor.tool, d.editor.ask_where), (Tool::Convert, false));
+        d.key(Key::T);
+        d.key(Key::Escape);
+        assert!(d.editor.menu.is_none() && !d.closed());
+        assert_eq!(d.editor.format, ImageFormat::Jpeg);
+        d.key(Key::ArrowLeft);
+        assert_eq!(d.editor.format, ImageFormat::Png);
+        d.key(Key::Enter);
+        assert!(d.editor.ask_where);
+    }
+
+    #[test]
+    fn draw_with_the_keyboard_only() {
+        let mut d = Driver::new("drawkeys", Tool::Draw);
+        let points = |d: &Driver, i: usize| d.editor.marks.list()[i].points;
+        d.key(Key::Space);
+        assert_eq!(points(&d, 0), [[292.5, 492.0], [487.5, 820.0]]);
+        for _ in 0..3 {
+            d.key(Key::ArrowLeft);
+        }
+        d.key_with(Key::ArrowDown, SHIFT);
+        assert_eq!(points(&d, 0), [[226.5, 492.0], [421.5, 842.0]]);
+        // All of that is undone at once, as it was quick.
+        d.shortcut(Key::Z);
+        assert_eq!(points(&d, 0)[0], [292.5, 492.0]);
+        for key in [Key::Num3, Key::Space, Key::C, Key::W] {
+            d.key(key);
+        }
+        let arrow = d.editor.marks.list()[1];
+        assert_eq!((arrow.shape, arrow.color), (MarkShape::Arrow, [249, 130, 22]));
+        d.key(Key::N);
+        d.key(Key::B);
+        assert!(d.editor.marks.list()[0].filled && d.editor.marks.list()[0].color == RED);
+        for _ in 0..100 {
+            d.key(Key::ArrowRight);
+        }
+        assert_eq!(points(&d, 0)[1][0], 780.0, "not out of the image");
+        d.key(Key::Delete);
+        assert_eq!(d.editor.marks.list().len(), 1);
+        d.shortcut(Key::S);
+        assert_eq!(d.saved("a_marked.png"), [780, 1312]);
+    }
+
+    #[test]
+    fn tab_reaches_the_buttons() {
+        let mut d = Driver::new("tab", Tool::Crop);
+        // The only one is the one that saves.
+        d.key(Key::Tab);
+        d.settle();
+        assert!(d.ctx.wants_keyboard_input());
+        d.key(Key::Escape);
+        assert!(!d.closed());
+        d.settle();
+        d.key(Key::Tab);
+        d.settle();
+        d.key(Key::Enter);
+        d.settle();
+        assert_eq!(d.saved("a_cropped.png"), [780, 1312]);
+        assert!(!d.editor.ask_where);
+    }
+
+    #[test]
+    fn copies_the_path_after_saving() {
+        let mut d = Driver::new("copypath", Tool::Crop);
+        std::fs::create_dir_all(d.dir.join(".git")).unwrap();
+        let full = |d: &Driver, name: &str| d.dir.join(name).to_str().unwrap().replace('\\', "/");
+        d.key_with(Key::Y, Modifiers::SHIFT);
+        d.shortcut(Key::S);
+        d.settle();
+        assert_eq!((d.editor.copy_path, &d.editor.copied), (CopyPath::Off, &None));
+        d.key(Key::Y);
+        d.shortcut(Key::S);
+        d.settle();
+        assert_eq!(d.editor.copied.take().unwrap(), "a_cropped_cropped.png");
+        // With the mouse: the last of the three choices
+        let area = d.ctx.memory(|m| m.area_rect("copy path")).unwrap();
+        assert!(area.max.x < 400.0 - 3.0 * 44.0 && area.max.y <= BAR, "{area:?}");
+        d.click(pos2(area.max.x - 10.0, 16.0));
+        assert_eq!(d.editor.copy_path, CopyPath::Full);
+        // Also with a place chosen after Enter, before it closes
+        std::fs::create_dir_all(d.dir.join("img")).unwrap();
+        let ctx = d.ctx.clone();
+        d.editor.save_as(&ctx, d.dir.join("img/my photo.png"));
+        assert_eq!(d.editor.copied.take().unwrap(), full(&d, "img/my photo.png"));
+        // At any time, whatever was chosen
+        d.send(vec![Event::Copy]);
+        assert_eq!(d.editor.copied.take().unwrap(), "a_cropped_cropped.png");
+        // An unsaved screenshot has none.
+        d.editor.temp = d.editor.loaded.as_ref().map(|l| l.path.clone());
+        d.send(vec![Event::Copy]);
+        assert_eq!(d.editor.copied, None);
+        d.editor.temp = None;
     }
 
     #[test]

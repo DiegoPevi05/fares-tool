@@ -1,9 +1,12 @@
 //! Things for programmers: projects and how to open them, ports in use, and
-//! values that are often needed. Looks both in Windows and in WSL.
-#![cfg(windows)]
+//! values that are often needed. On Windows it looks both there and in WSL. On Linux
+//! the system itself takes the place of the one distribution.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod generate;
 pub mod ports;
+#[cfg(windows)]
+mod ports_windows;
 pub mod projects;
 mod wsl;
 

@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Area, Color32, ColorImage, CursorIcon, FontId, Id, Key, Layout, Mesh, Order,
+    self, pos2, vec2, Align, Align2, Area, Color32, ColorImage, CursorIcon, FontId, Id, Key, Layout, Mesh, Modifiers, Order,
     Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
     ViewportCommand,
 };
@@ -17,7 +17,7 @@ use tool_pdf::{Page, Picture, Viewer};
 use crate::draw::{button, separator, trash_icon, undo_icon};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
 use crate::theme::{self, shadow, ERROR, INK, LINE, MUTED, SURFACE};
-use crate::window::{self, choose_output, pill, same_file, Job, Toast, BAR, MARGIN};
+use crate::window::{self, arrow, choose_output, cycle, pill, same_file, Job, Toast, BAR, MARGIN};
 use crate::PdfTool;
 
 /// Height of controls and button below the pages.
@@ -166,6 +166,12 @@ struct PdfEditor {
     /// Card clicked last, for Shift
     anchor: usize,
     dragged: Option<usize>,
+    /// Card for the keys, and whether it is marked
+    cursor: usize,
+    keyed: bool,
+    /// Scroll to it.
+    follow: bool,
+    columns: usize,
     error: Option<String>,
     split: SplitInto,
     png: bool,
@@ -194,6 +200,10 @@ impl PdfEditor {
             alone: None,
             anchor: 0,
             dragged: None,
+            cursor: 0,
+            keyed: false,
+            follow: false,
+            columns: 1,
             error: None,
             split: SplitInto::One,
             png: true,
@@ -278,9 +288,9 @@ impl PdfEditor {
 
     fn hint(&self) -> &'static str {
         match self.tool {
-            PdfTool::Pages => "Click to select  ·  Drag to move  ·  Double-click to look closer",
-            PdfTool::Merge => "Drag to change the order  ·  Drop more files here",
-            PdfTool::Split | PdfTool::Images => "Click to select pages  ·  Double-click to look closer",
+            PdfTool::Pages => "Click to select  ·  Drag to move  ·  Double-click to look closer  ·  F1 for keys",
+            PdfTool::Merge => "Drag to change the order  ·  Drop more files here  ·  F1 for keys",
+            PdfTool::Split | PdfTool::Images => "Click to select pages  ·  Double-click to look closer  ·  F1 for keys",
         }
     }
 
@@ -504,11 +514,9 @@ impl PdfEditor {
     // -------------------------------------------------------------------- frame
 
     fn frame(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.alone.take().is_none() {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                return;
-            }
+        if window::escape(ctx, false) && self.menu.take().is_none() && self.alone.take().is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         let dropped: Vec<PathBuf> = dropped.into_iter().filter(|f| tool_pdf::is_supported(f)).collect();
@@ -521,7 +529,9 @@ impl PdfEditor {
         }
         self.receive(ctx);
         if self.menu.is_none() && !self.items.is_empty() {
-            self.keys(ctx);
+            for (key, m) in window::pressed(ctx) {
+                self.key(ctx, key, m);
+            }
         }
 
         let mut wishes = vec![];
@@ -554,7 +564,7 @@ impl PdfEditor {
                     if canvas.contains(p) {
                         self.dragged = None;
                         self.menu_pos = Some(p);
-                        self.menu = Some(RadialMenu::new(Ring::Pdf, ui.input(|i| i.time)));
+                        self.menu = Some(RadialMenu::in_window(Ring::Pdf, ui.input(|i| i.time), false));
                     }
                 }
                 if let Some(menu) = &mut self.menu {
@@ -565,7 +575,7 @@ impl PdfEditor {
                             self.menu = None;
                             self.alone = None;
                             self.tool = tool;
-                            self.anchor = 0;
+                            (self.anchor, self.cursor) = (0, 0);
                             self.toast.say(ctx, true, self.hint());
                         }
                         Outcome::Dismissed => self.menu = None,
@@ -582,33 +592,173 @@ impl PdfEditor {
             self.controls(ctx);
         }
         self.toast.show(ctx, false);
+        window::help(ctx, self.help());
     }
 
-    fn keys(&mut self, ctx: &egui::Context) {
-        let pressed = |k| ctx.input(|i| i.key_pressed(k));
-        let command = ctx.input(|i| i.modifiers.command);
+    fn help(&self) -> &'static [(&'static str, &'static str)] {
+        if self.alone.is_some() {
+            return &[("Arrows", "Other pages"), ("V, Space", "Back to all pages")];
+        }
+        match self.tool {
+            PdfTool::Pages => &[
+                ("Arrows", "Go to a page"),
+                ("Space", "Select it"),
+                ("Shift + arrows", "Select several"),
+                ("Ctrl + arrows", "Move it, or the selected ones"),
+                ("L  R", "Turn left, right"),
+                ("Del, Ctrl + Z", "Remove, undo"),
+                ("V", "Look closer"),
+                ("Ctrl + O", "Add files"),
+                ("Ctrl + A", "Select all or none"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+            ],
+            PdfTool::Merge => &[
+                ("Arrows", "Go to a file"),
+                ("Ctrl + arrows", "Move it"),
+                ("Del, Ctrl + Z", "Remove, undo"),
+                ("V", "Look closer"),
+                ("Ctrl + O", "Add files"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the first one"),
+                ("Enter", "Save as, and close"),
+            ],
+            PdfTool::Split => &[
+                ("Arrows", "Go to a page"),
+                ("Space", "Select it"),
+                ("Shift + arrows", "Select several"),
+                ("Ctrl + A", "Select all or none"),
+                ("F", "One PDF, or one per page"),
+                ("V", "Look closer"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+                ("Backspace", "Cancel saving"),
+            ],
+            PdfTool::Images => &[
+                ("Arrows", "Go to a page"),
+                ("Space", "Select it"),
+                ("Shift + arrows", "Select several"),
+                ("Ctrl + A", "Select all or none"),
+                ("F", "PNG or JPG"),
+                ("D", "Size of the images"),
+                ("V", "Look closer"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+                ("Backspace", "Cancel saving"),
+            ],
+        }
+    }
+
+    fn key(&mut self, ctx: &egui::Context, key: Key, m: Modifiers) {
+        let way = arrow(key);
         if let Some(i) = self.alone {
-            if pressed(Key::ArrowRight) || pressed(Key::ArrowDown) {
-                self.alone = Some((i + 1).min(self.items.len() - 1));
-            } else if pressed(Key::ArrowLeft) || pressed(Key::ArrowUp) {
-                self.alone = Some(i.saturating_sub(1));
+            match way {
+                Some([x, y]) if x + y > 0 => self.alone = Some((i + 1).min(self.items.len() - 1)),
+                Some(_) => self.alone = Some(i.saturating_sub(1)),
+                None if matches!(key, Key::V | Key::Space) => self.alone = None,
+                None => {}
             }
             return;
         }
-        if command && pressed(Key::A) {
-            self.select_all();
-        }
-        if self.arranges() {
-            if command && pressed(Key::Z) {
-                self.undo();
+        if let Some(j) = &self.job {
+            // Nothing may change meanwhile.
+            if key == Key::Backspace {
+                j.cancel();
             }
-            if (pressed(Key::Delete) || pressed(Key::Backspace)) && self.selected() > 0 {
-                self.delete(ctx);
+            return;
+        }
+        if let Some([x, y]) = way {
+            return self.go(x as isize + y as isize * self.columns as isize, m);
+        }
+        let cards = self.cards();
+        let here = cards.get(self.cursor).map(|c| c.items.clone()).unwrap_or_default();
+        match key {
+            Key::A if m.command => self.select_all(),
+            Key::O if m.command && self.arranges() => self.ask_files = true,
+            Key::Z if m.command && self.arranges() => self.undo(),
+            Key::S if m.command => {
+                if self.can_save(ctx) {
+                    let out = self.suggested_output();
+                    self.save(ctx, out, false);
+                }
             }
+            Key::Space => {
+                (self.keyed, self.follow) = (true, true);
+                self.click(self.cursor, m.shift);
+            }
+            Key::V => self.alone = here.first().copied(),
+            Key::L | Key::R if self.tool == PdfTool::Pages => {
+                self.on_chosen(&here, |e| e.turn(if key == Key::R { 1 } else { 3 }));
+            }
+            Key::Delete | Key::Backspace if self.arranges() => self.on_chosen(&here, |e| e.delete(ctx)),
+            Key::F if self.tool == PdfTool::Split => {
+                self.split = cycle(&[SplitInto::One, SplitInto::Each], self.split, false);
+            }
+            Key::F if self.tool == PdfTool::Images => self.png = !self.png,
+            Key::D if self.tool == PdfTool::Images => self.dots = cycle(&[100, 200, 300], self.dots, m.shift),
+            Key::T => {
+                self.dragged = None;
+                self.menu_pos = None;
+                self.menu = Some(RadialMenu::in_window(Ring::Pdf, ctx.input(|i| i.time), true));
+            }
+            Key::Enter => self.ask_where = self.can_save(ctx),
+            _ => {}
         }
-        if pressed(Key::Enter) && self.can_save(ctx) {
-            self.ask_where = true;
+    }
+
+    /// The selected pages, or if there are none the one marked with the arrows.
+    fn on_chosen(&mut self, here: &[usize], act: impl FnOnce(&mut Self)) {
+        if self.selected() > 0 {
+            return act(self);
         }
+        if !self.keyed {
+            return;
+        }
+        let before = self.undo.len();
+        here.iter().for_each(|&i| self.items[i].on = true);
+        act(self);
+        self.items.iter_mut().for_each(|i| i.on = false);
+        // Undoing does not bring back a selection that was never made.
+        if let Some(items) = self.undo.get_mut(before) {
+            items.iter_mut().for_each(|i| i.on = false);
+        }
+    }
+
+    /// Arrow keys. With Shift they select, with Ctrl they move what is marked.
+    fn go(&mut self, by: isize, m: Modifiers) {
+        let cards = self.cards();
+        let last = cards.len().saturating_sub(1);
+        self.follow = true;
+        if !std::mem::replace(&mut self.keyed, true) && !m.shift && !m.command {
+            // The first time it only shows where it is.
+            return;
+        }
+        let Some(to) = self.cursor.checked_add_signed(by).map(|to| to.min(last)) else { return };
+        if m.command {
+            if !self.arranges() || to == self.cursor {
+                return;
+            }
+            let moved = self.items[cards[self.cursor].items[0]].page;
+            // In front of the card there, or behind it when going forwards
+            self.move_to(self.cursor, if by > 0 { to + 1 } else { to });
+            let same = |c: &Card| self.items[c.items[0]].page == moved;
+            self.cursor = self.cards().iter().position(same).unwrap_or(to);
+            return;
+        }
+        if m.shift && self.tool != PdfTool::Merge {
+            if self.selected() == 0 {
+                self.anchor = self.cursor;
+            }
+            self.cursor = to;
+            let anchor = self.anchor;
+            self.click(to, true);
+            self.anchor = anchor;
+            return;
+        }
+        self.cursor = to;
     }
 
     fn grid(&mut self, ui: &mut Ui, area: Rect, wishes: &mut Vec<Wish>) {
@@ -628,6 +778,11 @@ impl PdfEditor {
             let from = ((area.min.y - corner.y) / CELL.y).floor().max(0.0) as usize * columns;
             let to = (((area.max.y - corner.y) / CELL.y).ceil().max(0.0) as usize * columns).min(cards.len());
             let mut visible = HashSet::new();
+            self.columns = columns;
+            self.cursor = self.cursor.min(cards.len().saturating_sub(1));
+            if std::mem::take(&mut self.follow) {
+                ui.scroll_to_rect(cell(self.cursor).expand(8.0), None);
+            }
             for i in from..to {
                 let page = self.items[cards[i].items[0]].page;
                 visible.insert((page.source, page.page));
@@ -653,7 +808,7 @@ impl PdfEditor {
 
     fn card(&mut self, ui: &mut Ui, cell: Rect, i: usize, card: &Card) {
         let first = self.items[card.items[0]].page;
-        let resp = ui.interact(cell.shrink(3.0), Id::new(("card", i)), Sense::click_and_drag());
+        let resp = ui.interact(cell.shrink(3.0), Id::new(("card", i)), window::CLICK_AND_DRAG);
         if self.menu.is_none() {
             if resp.double_clicked() {
                 // The two clicks selected it and took that back.
@@ -661,6 +816,7 @@ impl PdfEditor {
             }
             if resp.clicked() {
                 self.click(i, ui.input(|i| i.modifiers.shift));
+                (self.cursor, self.keyed) = (i, false);
             }
             if resp.drag_started_by(egui::PointerButton::Primary) && self.arranges() && self.job.is_none() {
                 self.dragged = Some(i);
@@ -672,6 +828,9 @@ impl PdfEditor {
         if card.on || resp.hovered() {
             let gray = if card.on { 226 } else { 244 };
             p.rect_filled(cell.shrink(3.0), 10.0, Color32::from_gray(gray));
+        }
+        if self.keyed && i == self.cursor {
+            p.rect_stroke(cell.shrink(3.0), 10.0, Stroke::new(1.8_f32, INK));
         }
         let r = self.paint_page(p, paper, first, if faded { 0.35 } else { 1.0 }, card.items.len() > 1);
         if card.on {
@@ -756,7 +915,7 @@ impl PdfEditor {
             wishes.push((key.0, key.1, LARGE));
         }
         self.paint_page(ui.painter(), canvas.shrink(MARGIN), item.page, 1.0, false);
-        let clicked = ui.interact(canvas, Id::new("alone"), Sense::click()).clicked();
+        let clicked = ui.interact(canvas, Id::new("alone"), window::CLICK).clicked();
         if clicked && self.menu.is_none() {
             self.alone = None;
         }
@@ -765,6 +924,7 @@ impl PdfEditor {
     fn controls(&mut self, ctx: &egui::Context) {
         let mut save = false;
         Area::new(Id::new("save"))
+            .sense(window::CLICK)
             .order(Order::Middle)
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -14.0))
             .show(ctx, |ui| {
@@ -1120,6 +1280,50 @@ mod tests {
         assert_eq!(d.ed().items.len(), 6);
         assert_eq!(d.numbers("a.pdf"), [10, 11, 12, 13, 14, 15]);
         assert!(!d.closed);
+    }
+
+    #[test]
+    fn arranges_pages_with_the_keyboard_only() {
+        let mut d = Driver::new("pagekeys", PdfTool::Pages);
+        let pages = |d: &mut Driver| d.ed().items.iter().map(|i| i.page.page).collect::<Vec<_>>();
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let key = |d: &mut Driver, key, modifiers| {
+            d.modifiers = modifiers;
+            d.key(key);
+            d.modifiers = Modifiers::NONE;
+        };
+        // The first time it only shows where it is. Five columns, two rows.
+        d.key(Key::ArrowDown);
+        assert_eq!(d.ed().cursor, 0);
+        key(&mut d, Key::ArrowRight, ctrl);
+        assert_eq!((pages(&mut d), d.ed().cursor), (vec![1, 0, 2, 3, 4, 5], 1));
+        key(&mut d, Key::ArrowDown, ctrl);
+        assert_eq!((pages(&mut d), d.ed().cursor), (vec![1, 2, 3, 4, 5, 0], 5));
+        key(&mut d, Key::ArrowLeft, ctrl);
+        assert_eq!((pages(&mut d), d.ed().cursor), (vec![1, 2, 3, 4, 0, 5], 4));
+        // Without a selection the marked one is turned, and stays unselected.
+        d.key(Key::R);
+        assert_eq!((d.ed().items[4].page.turns, d.ed().selected()), (1, 0));
+        d.key(Key::ArrowUp);
+        assert_eq!(d.ed().cursor, 4, "nothing above");
+        d.key(Key::ArrowLeft);
+        key(&mut d, Key::ArrowLeft, Modifiers::SHIFT);
+        key(&mut d, Key::ArrowLeft, Modifiers::SHIFT);
+        assert_eq!(d.ed().items.iter().map(|i| i.on).collect::<Vec<_>>(), [false, true, true, true, false, false]);
+        d.key(Key::Delete);
+        assert_eq!(pages(&mut d), [1, 0, 5]);
+        d.key(Key::V);
+        assert!(d.ed().alone.is_some());
+        d.key(Key::V);
+        key(&mut d, Key::S, ctrl);
+        d.until("the file", |e| e.job.is_none());
+        assert_eq!(d.pages("a_edited.pdf"), [(11, 0), (10, 1), (15, 1)], "15 is stored lying");
+        d.key(Key::T);
+        d.key(Key::Num4);
+        d.key(Key::F);
+        assert!(d.ed().tool == PdfTool::Images && !d.ed().png);
+        d.key(Key::Escape);
+        assert!(d.closed);
     }
 
     #[test]

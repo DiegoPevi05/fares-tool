@@ -56,6 +56,9 @@ struct Ports {
     stubborn: Option<Port>,
     messages: (mpsc::Sender<Message>, mpsc::Receiver<Message>),
     toast: Toast,
+    /// Port for the keys, once they were used
+    current: Option<Port>,
+    follow: bool,
 }
 
 impl Ports {
@@ -74,6 +77,8 @@ impl Ports {
             stubborn: None,
             messages: mpsc::channel(),
             toast: Toast::default(),
+            current: None,
+            follow: false,
         }
     }
 
@@ -104,7 +109,7 @@ impl Ports {
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if window::escape(ctx, true) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -145,6 +150,7 @@ impl Ports {
             self.look(ctx);
         }
         ctx.request_repaint_after(Duration::from_secs_f64(EVERY));
+        self.keys(ctx);
 
         egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE)).show(ctx, |ui| {
             let whole = ui.max_rect();
@@ -155,6 +161,66 @@ impl Ports {
             window::chrome(ui, whole);
         });
         self.toast.show(ctx, false);
+        window::help(ctx, &[
+            ("Type", "Search a port or program"),
+            ("Up, Down", "Choose"),
+            ("Enter", "Stop it, asks once more"),
+        ]);
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        let all: Vec<Port> = self.shown().into_iter().filter(|p| p.can_stop).collect();
+        let at = self.current.as_ref().and_then(|c| all.iter().position(|p| same(c, p)));
+        // Gone, or not among the results any more
+        self.current = at.map(|i| all[i].clone());
+        let typed = ctx.input(|i| {
+            let key = |e: &egui::Event| match e {
+                egui::Event::Key { key, pressed: true, repeat, .. } if !repeat || *key != Key::Enter => Some(*key),
+                _ => None,
+            };
+            i.events.iter().filter_map(key).collect::<Vec<_>>()
+        });
+        for key in typed {
+            let to = match (key, at) {
+                (Key::ArrowDown, Some(i)) => i + 1,
+                (Key::ArrowUp, Some(i)) => i.saturating_sub(1),
+                (Key::ArrowDown | Key::ArrowUp, None) => 0,
+                (Key::Enter, _) => {
+                    match self.current.clone() {
+                        Some(port) => self.press(ctx, &port),
+                        None => self.current = all.first().cloned(),
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(p) = all.get(to) {
+                (self.current, self.follow) = (Some(p.clone()), true);
+            }
+        }
+    }
+
+    /// The button of a port: asks first, and does it the second time.
+    fn press(&mut self, ctx: &egui::Context, port: &Port) {
+        if self.stopping.is_some() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if !self.sure.as_ref().is_some_and(|(p, until)| same(p, port) && now < *until) {
+            self.sure = Some((port.clone(), now + SURE));
+            ctx.request_repaint_after(Duration::from_secs_f64(SURE));
+            return;
+        }
+        let force = self.stubborn.as_ref().is_some_and(|p| same(p, port));
+        self.sure = None;
+        self.stopping = Some(port.clone());
+        let (stop, port) = (self.stop.clone(), port.clone());
+        let (tx, ctx) = (self.messages.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = stop(&port, force);
+            let _ = tx.send(Message::Stopped(port, result));
+            ctx.request_repaint();
+        });
     }
 
     fn rows(&mut self, ui: &mut Ui, area: Rect) {
@@ -177,6 +243,13 @@ impl Ports {
                     ui.painter().text(at, Align2::LEFT_BOTTOM, text, FontId::proportional(12.5), MUTED);
                 }
                 let (r, _) = ui.allocate_exact_size(vec2(area.width(), ROW), Sense::hover());
+                if self.current.as_ref().is_some_and(|c| same(c, port)) {
+                    if std::mem::take(&mut self.follow) {
+                        ui.scroll_to_rect(r.expand(10.0), None);
+                    }
+                    let mark = r.shrink2(vec2(MARGIN - 10.0, 2.0));
+                    ui.painter().rect(mark, 8.0, Color32::from_gray(248), Stroke::new(1.5_f32, INK));
+                }
                 if ui.is_rect_visible(r) {
                     self.row(ui, r.shrink2(vec2(MARGIN, 0.0)), port);
                 }
@@ -200,7 +273,7 @@ impl Ports {
         let left = r.min.x + 74.0;
         let room = tag.min.x - left - 12.0;
         let small = |text: &str, size: f32, color| {
-            ui.fonts(|f| f.layout_job(crate::clipboard::lines(text, size, color, room, 1, false)))
+            ui.fonts(|f| f.layout_job(crate::clip::lines(text, size, color, room, 1, false)))
         };
         let name = small(&port.name, 14.5, ink);
         if port.detail.is_empty() {
@@ -212,18 +285,17 @@ impl Ports {
         if !port.can_stop {
             return;
         }
-        let same = |o: &Port| (o.number, o.pid, &o.place) == (port.number, port.pid, &port.place);
-        let is = |other: &Option<Port>| other.as_ref().is_some_and(same);
+        let is = |other: &Option<Port>| other.as_ref().is_some_and(|o| same(o, port));
         if is(&self.stopping) {
             p.text(button.center(), Align2::CENTER_CENTER, "Stopping…", FontId::proportional(13.0), MUTED);
             return;
         }
         let id = Id::new(("stop", port.number, port.pid, side(&port.place)));
         // Also dragging, or the list would take a click with a slip of the mouse as scrolling.
-        let resp = ui.interact(button, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+        let resp = ui.interact(button, id, window::CLICK_AND_DRAG).on_hover_cursor(CursorIcon::PointingHand);
         let clicked = resp.clicked() || resp.drag_stopped() && resp.contains_pointer();
         let now = ui.input(|i| i.time);
-        let sure = self.sure.as_ref().is_some_and(|(p, until)| same(p) && now < *until);
+        let sure = self.sure.as_ref().is_some_and(|(p, until)| same(p, port) && now < *until);
         let force = is(&self.stubborn);
         let fill = match (sure, resp.hovered()) {
             (true, _) => ERROR,
@@ -234,23 +306,14 @@ impl Ports {
         let text = if sure { "Sure?" } else if force { "Force" } else { "Stop" };
         let color = if sure { SURFACE } else { INK };
         p.text(button.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), color);
-        if clicked && self.stopping.is_none() {
-            if !sure {
-                self.sure = Some((port.clone(), now + SURE));
-                ui.ctx().request_repaint_after(Duration::from_secs_f64(SURE));
-                return;
-            }
-            self.sure = None;
-            self.stopping = Some(port.clone());
-            let (stop, port) = (self.stop.clone(), port.clone());
-            let (tx, ctx) = (self.messages.0.clone(), ui.ctx().clone());
-            std::thread::spawn(move || {
-                let result = stop(&port, force);
-                let _ = tx.send(Message::Stopped(port, result));
-                ctx.request_repaint();
-            });
+        if clicked {
+            self.press(ui.ctx(), port);
         }
     }
+}
+
+fn same(a: &Port, b: &Port) -> bool {
+    (a.number, a.pid, &a.place) == (b.number, b.pid, &b.place)
 }
 
 fn stop_place(row: Rect) -> Rect {
@@ -333,6 +396,31 @@ mod tests {
         click(&mut ui, 10.0, 0.1);
         click(&mut ui, 0.0, 1.0);
         assert_eq!(*calls.lock().unwrap(), [(5173, false), (5173, true)]);
+        // The same with the keyboard, for the other one
+        let mut key = |ui: &mut Ports, key, repeat: bool| {
+            let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            // egui itself notices that a key was not released.
+            if !repeat {
+                send(ui, 0.02, vec![event(false)]);
+            }
+            send(ui, 0.02, vec![event(true)]);
+            for _ in 0..1000 {
+                if ui.stopping.is_none() {
+                    break;
+                }
+                send(ui, 0.001, vec![]);
+            }
+        };
+        // The first press marks one, whatever is left on top.
+        ui.search = "80".into();
+        for k in [Key::ArrowDown, Key::ArrowDown, Key::Enter] {
+            key(&mut ui, k, false);
+        }
+        assert_eq!(ui.current.as_ref().map(|p| p.number), Some(8080), "135 cannot be stopped");
+        key(&mut ui, Key::Enter, true);
+        assert_eq!(calls.lock().unwrap().len(), 2, "held down is not an answer");
+        key(&mut ui, Key::Enter, false);
+        assert_eq!(calls.lock().unwrap().last(), Some(&(8080, false)));
         ui.search = "81".into();
         assert!(ui.shown().is_empty());
         ui.search = "80".into();

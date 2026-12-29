@@ -1,5 +1,6 @@
 //! PDF tool: show pages, and write new PDFs with chosen pages of PDFs and
 //! images. Text and pictures are copied as they are, never drawn again.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

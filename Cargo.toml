@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/fares-core", "crates/tool-image", "crates/tool-video", "crates/tool-pdf", "crates/tool-clipboard", "crates/tool-code", "crates/fares-cli", "crates/fares-gui"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.3"
 edition = "2021"
 
 [workspace.dependencies]

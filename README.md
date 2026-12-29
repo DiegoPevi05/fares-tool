@@ -8,12 +8,26 @@ Suite of small tools with a shared core, CLI, and radial "Sunflower" GUI.
 - `crates/tool-image` – image converter, resizer, and cropper (`ImageConverter`), pure logic
 - `crates/tool-video` – reads single frames and cuts videos with the decoders built into Windows, or FFmpeg if it is installed
 - `crates/tool-clipboard` – clipboard history
-- `crates/tool-code` – projects, ports in use, and generated values, in Windows and WSL
+- `crates/tool-code` – projects, ports in use, and generated values, in Windows and WSL, or in Linux
 - `crates/tool-pdf` – writes new PDFs from chosen pages of PDFs and images; pages are drawn with the PDF reader of Windows
 - `crates/fares-cli`  – CLI binary `fares` (one subcommand per tool)
 - `crates/fares-gui`  – `eframe`/`egui` GUI with the radial **FARES** sunflower menu
 
-## Run on Windows
+## Install on Windows
+
+Run `Fares-Setup-<version>.exe` (Windows 10 or 11, 64 bits). It needs no administrator rights and nothing else installed. Windows warns about an unknown publisher, because the installer is not signed: **More info > Run anyway**. Run a newer one to update; uninstall in Settings > Apps.
+
+To build it, install NSIS (`winget install NSIS.NSIS`) and run `scripts/build-installer.ps1`. The result is in `dist`.
+
+## Install on Linux
+
+Unpack `fares-<version>-linux.zip` and run `./install.sh` in it. It builds Fares with [Rust](https://rustup.rs) for your user, without administrator rights, and says so if something is missing. On GNOME it also sets **Ctrl+Alt+F**; on other desktops, add a shortcut for `~/.local/bin/fares-gui` in the keyboard settings. `./uninstall.sh` removes it.
+
+Works there: the ring, images, projects, ports and generated values. Not yet: video, PDF, clipboard history, screenshots and colors, which are shown as "soon". Nothing stays in the background; the shortcut starts the ring each time.
+
+`python scripts/build-linux-zip.py` makes the zip. The result is in `dist`.
+
+## Build and run on Windows
 
 Needs [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools.
 
@@ -24,7 +38,7 @@ cargo build --release -p fares-gui
 
 The menu opens once, then Fares waits in the background:
 
-- **Ctrl+Alt+F**, or a mouse button of your choice, opens the menu around the mouse, in any program. Press it again, press Esc, or click elsewhere to close it.
+- **Ctrl+Alt+F** opens the menu in the middle of the screen, and a mouse button of your choice opens it around the mouse, in any program. Press it again or click elsewhere to close it. **Esc** goes back one ring, and closes the first one.
 - **Click** a category (Image) to open its options. Click the center to go back.
 - **Click** a tool to use it. Crop, Resize, Convert and Draw open the image selected in Explorer, or ask for a file.
 - **Image > Screenshot** freezes the screen: drag an area, or click for the whole monitor. It opens in the editor, ready to draw on. Nothing is kept until you save it (by default in Pictures\Screenshots).
@@ -39,6 +53,14 @@ The menu opens once, then Fares waits in the background:
 - **Back** (the mouse button Mouse4 unless changed) returns to the previous ring. With the menu closed, in any program, it opens the ring used last; a Fares window in use is closed first. The button no longer goes back in browsers, unless you remove or change it.
 - **Settings > Shortcut** sets a key combination and a mouse button (middle or side buttons) for opening the menu, and others for going back. They are saved in `%APPDATA%\fares\shortcut.txt`.
 - **Settings > Quit** stops Fares.
+
+### Without the mouse
+
+- **1 to 6** choose an option of the ring at once: Ctrl+Alt+F, 1, 1 is Image > Crop.
+- **Arrows** (or Tab) move and **Enter** chooses. **Esc** or **Backspace** goes back one ring, and closes the first one. The program in use keeps the focus, and these keys only work in the ring while it is open.
+- **Settings > Shortcut** adds other keys for moving, such as W A S D or H J K L.
+- **F1** lists the keys of any window. **T** opens the ring of tools in the image, video and PDF windows, **Ctrl+S** saves next to the original, **Enter** asks where to save, **Tab** goes through buttons and fields.
+- Screenshot and Color: arrows move the cross (Shift faster, Ctrl by one pixel), Space marks the first corner, Enter takes it.
 
 Other ways to start it:
 
@@ -63,6 +85,7 @@ The editor shows only the image and is used with the mouse:
 - **Draw** adds rectangles, circles and arrows: choose color, width, and border only or filled. Click a shape to move, resize, recolor or delete it (Del). Shift draws squares and circles, Ctrl+Z undoes.
 - **Bottom button** saves a new file next to the original, which is never changed. The editor continues with the new file.
 - **Enter** asks where to save, with which name and format, then closes the editor.
+- **Copy path** (top left, or **Y**) copies where the image was saved, ready to paste in code: relative to the project (the repository or added project it is in), or full. Outside of projects it is always the full one. The choice is remembered. **Ctrl+C** copies the relative path of the open image at any time, **Ctrl+Shift+C** the full one. Images in WSL get their Linux path.
 - **Right-click** to switch tools, **Esc** to close.
 
 The video window works the same way (bottom button, Enter, right-click, Esc), and:
@@ -96,8 +119,6 @@ Projects and ports:
 - The ring only looks in WSL if it is already running. The window of all projects starts it.
 - In WSL, **Stop** asks the program to end. If it does not, the button changes to **Force**. In Windows it always ends at once, so unsaved work in it is lost. Programs of the system and of other users cannot be stopped.
 - Generated passwords have 20 characters and are kept out of the clipboard history.
-
-On Linux only the image editor is available.
 
 To start with Windows, the registry value `Fares` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` runs the program with `--background`. It can be turned off in Task Manager > Startup apps.
 

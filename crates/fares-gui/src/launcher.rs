@@ -65,6 +65,8 @@ struct Launcher {
     /// Take a screenshot as soon as the menu is gone from the screen.
     /// ... with this argument.
     screenshot: Option<&'static str>,
+    /// The keyboard was used last.
+    keys: bool,
     /// The last things copied, newest first
     clips: Vec<(Entry, Clip)>,
     new_clips: (mpsc::Sender<NewClips>, mpsc::Receiver<NewClips>),
@@ -95,6 +97,7 @@ impl Launcher {
             selection: vec![],
             one_shot,
             screenshot: None,
+            keys: false,
             clips: vec![],
             new_clips: mpsc::channel(),
             projects: vec![],
@@ -105,6 +108,15 @@ impl Launcher {
             launcher.load_projects();
         }
         Ok(launcher)
+    }
+
+    fn finish(&mut self, ctx: &egui::Context, now: f64, outcome: Outcome) {
+        if let (Some(menu), true) = (&mut self.menu, outcome != Outcome::None) {
+            menu.close(now);
+        }
+        if let Outcome::Chosen(action) = outcome {
+            self.run_action(ctx, action);
+        }
     }
 
     fn run_action(&mut self, ctx: &egui::Context, action: Action) {
@@ -240,7 +252,7 @@ impl eframe::App for Launcher {
         let now = ctx.input(|i| i.time);
         while let Ok(event) = self.overlay.events.try_recv() {
             match event {
-                Event::Opened(last) => {
+                Event::Opened { last, keys } => {
                     self.overlay.reset_clicks();
                     self.selection.clear();
                     let root = match &self.one_shot {
@@ -249,7 +261,12 @@ impl eframe::App for Launcher {
                         Some(_) => Ring::Edit,
                         None => Ring::Main,
                     };
-                    self.menu = Some(RadialMenu::new(root, now));
+                    let mut menu = RadialMenu::new(root, now);
+                    menu.clips = self.clips.iter().map(|c| c.1.clone()).collect();
+                    if keys {
+                        menu.use_keys();
+                    }
+                    self.menu = Some(menu);
                     if self.one_shot.is_none() {
                         self.load_clips(ctx);
                         self.load_projects();
@@ -268,6 +285,10 @@ impl eframe::App for Launcher {
                         menu.go_back(now);
                     }
                 }
+                Event::Key(key) => {
+                    let outcome = self.menu.as_mut().map(|m| m.press(key, now));
+                    self.finish(ctx, now, outcome.unwrap_or(Outcome::None));
+                }
                 Event::Selection(files) => {
                     self.selection = files;
                 }
@@ -285,6 +306,7 @@ impl eframe::App for Launcher {
             // The last painted frame was fully transparent, so nothing stale
             // flashes the next time the window is shown.
             let (ring, project) = menu.place();
+            self.keys = menu.uses_keys();
             // Leaving through the first ring does not forget the last one.
             if ring != Ring::Main {
                 let project = self.projects.get(project).filter(|_| ring == Ring::Project);
@@ -293,7 +315,8 @@ impl eframe::App for Launcher {
             self.menu = None;
             self.overlay.hide();
             if let Some(what) = self.screenshot.take() {
-                spawn(&[what.as_ref()]);
+                let keys = self.keys.then_some("--keys".as_ref());
+                spawn(&[what.as_ref()].into_iter().chain(keys).collect::<Vec<_>>());
             }
             if self.one_shot.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -310,14 +333,7 @@ impl eframe::App for Launcher {
                 menu.show(ui, center)
             })
             .inner;
-        match outcome {
-            Outcome::None => {}
-            Outcome::Dismissed => menu.close(now),
-            Outcome::Chosen(action) => {
-                menu.close(now);
-                self.run_action(ctx, action);
-            }
-        }
+        self.finish(ctx, now, outcome);
     }
 }
 

@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Area, Color32, CursorIcon, Id, Order, Rect, ResizeDirection, RichText,
+    self, pos2, vec2, Align2, Area, Color32, CursorIcon, Id, Key, Modifiers, Order, Rect, ResizeDirection, RichText,
     Sense, Stroke, Ui, Vec2, ViewportCommand,
 };
 
@@ -18,12 +18,19 @@ pub const BAR: f32 = 32.0;
 /// Space around the picture, so its corner handles are easy to grab.
 pub const MARGIN: f32 = 20.0;
 const MIN_SIZE: Vec2 = vec2(400.0, 440.0);
+/// Behind selected text
+const MARKED: Color32 = Color32::from_gray(200);
 const TOAST_SECONDS: f64 = 5.0;
+
+pub fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/fares.png")).unwrap_or_default()
+}
 
 pub fn options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Fares")
+            .with_icon(icon())
             .with_inner_size([920.0, 680.0])
             .with_min_inner_size(MIN_SIZE)
             .with_decorations(false),
@@ -44,6 +51,122 @@ pub fn fit(ctx: &egui::Context, size: [u32; 2], panel: f32) -> bool {
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(window));
     ctx.send_viewport_cmd(ViewportCommand::OuterPosition(((monitor - window) / 2.0).to_pos2()));
     true
+}
+
+// ------------------------------------------------------------------- keyboard
+
+/// For places that are only for the mouse, which Tab leaves out.
+pub const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
+pub const CLICK_AND_DRAG: Sense = Sense { click: true, drag: true, focusable: false };
+
+fn busy_id() -> Id {
+    Id::new("keyboard was busy")
+}
+
+fn help_id() -> Id {
+    Id::new("help is open")
+}
+
+/// Whether Esc closes the window now. First it leaves the list of keys, then a field or
+/// button reached with Tab. With `typing` there is a field that always has the keyboard.
+pub fn escape(ctx: &egui::Context, typing: bool) -> bool {
+    if !ctx.input(|i| i.key_pressed(Key::Escape)) {
+        return false;
+    }
+    let was = |id| ctx.data_mut(|d| d.remove_temp::<bool>(id)).unwrap_or(false);
+    // Both, so that nothing is left for the next time.
+    let (help, busy) = (was(help_id()), was(busy_id()));
+    !help && (typing || !busy)
+}
+
+/// The list of keys, shown and hidden with F1. Has to be called at the end of each frame.
+pub fn help(ctx: &egui::Context, rows: &[(&str, &str)]) {
+    let busy = ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open());
+    let mut open = ctx.data(|d| d.get_temp::<bool>(help_id())).unwrap_or(false);
+    if ctx.input(|i| i.key_pressed(Key::F1)) {
+        open = !open;
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(busy_id(), busy);
+        d.insert_temp(help_id(), open);
+    });
+    if !open {
+        return;
+    }
+    let place = Area::new(Id::new("help")).order(Order::Tooltip).interactable(false);
+    place.anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        theme::panel().inner_margin(18.0).show(ui, |ui| {
+            egui::Grid::new("keys").num_columns(2).spacing(vec2(22.0, 7.0)).show(ui, |ui| {
+                for (key, what) in rows.iter().chain(&[("Tab", "Buttons and fields"), ("F1", "This list"), ("Esc", "Back, or close")]) {
+                    ui.label(RichText::new(*key).size(13.5).strong().color(INK));
+                    ui.label(RichText::new(*what).size(13.5).color(theme::MUTED));
+                    ui.end_row();
+                }
+            });
+        });
+    });
+}
+
+/// Keys pressed for the window itself. With a field or button in use only Ctrl+S, as the
+/// others are for that one.
+pub fn pressed(ctx: &egui::Context) -> Vec<(Key, Modifiers)> {
+    let busy = ctx.wants_keyboard_input();
+    ctx.input(|i| {
+        let key = |e: &egui::Event| match e {
+            egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => {
+                let saves = modifiers.command && *key == Key::S;
+                // Holding others down must not do it again and again.
+                let again = arrow(*key).is_some() || *key == Key::Z;
+                (!(busy && !saves || *repeat && !again)).then_some((*key, *modifiers))
+            }
+            _ => None,
+        };
+        i.events.iter().filter_map(key).collect()
+    })
+}
+
+/// x and y of an arrow key.
+pub fn arrow(key: Key) -> Option<[i32; 2]> {
+    Some(match key {
+        Key::ArrowLeft => [-1, 0],
+        Key::ArrowRight => [1, 0],
+        Key::ArrowUp => [0, -1],
+        Key::ArrowDown => [0, 1],
+        _ => return None,
+    })
+}
+
+/// The one after `now` in `all`, or before it.
+pub fn cycle<T: PartialEq + Copy>(all: &[T], now: T, back: bool) -> T {
+    let at = all.iter().position(|t| *t == now).unwrap_or(0);
+    all[(at + if back { all.len() - 1 } else { 1 }) % all.len()]
+}
+
+/// A number that can be typed. Reached with Tab, or with `type_now` at once, typing
+/// replaces what is there.
+pub fn number(ui: &mut Ui, field: egui::DragValue, type_now: bool) -> egui::Response {
+    use egui::text::{CCursor, CCursorRange};
+    // Black behind black digits would hide them.
+    let before = std::mem::replace(&mut ui.visuals_mut().selection.bg_fill, MARKED);
+    let resp = ui.add(field);
+    ui.visuals_mut().selection.bg_fill = before;
+    if type_now {
+        resp.request_focus();
+    }
+    if type_now || resp.gained_focus() {
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), resp.id).unwrap_or_default();
+        // More than any number has, so all of it
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::default(), CCursor::new(99))));
+        state.store(ui.ctx(), resp.id);
+    }
+    resp
+}
+
+/// Show that a button of our own has the keyboard.
+pub fn focus_line(ui: &Ui, resp: &egui::Response, rounding: f32) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(1.5), rounding, Stroke::new(1.8_f32, INK));
+    }
 }
 
 /// A short message at the top that goes away by itself.
@@ -74,6 +197,7 @@ impl Toast {
             .anchor(Align2::CENTER_TOP, vec2(0.0, BAR + 10.0))
             .show(ctx, |ui| {
                 theme::panel().show(ui, |ui| {
+                    ui.set_max_width(ctx.screen_rect().width() - 36.0);
                     let color = if *ok { INK } else { ERROR };
                     ui.label(RichText::new(text).color(color));
                 });
@@ -94,7 +218,9 @@ pub fn search(ui: &mut Ui, area: Rect, text: &mut String, hint: &str) {
         .vertical_align(egui::Align::Center)
         .lock_focus(true)
         .margin(vec2(0.0, 0.0));
+    let before = std::mem::replace(&mut ui.visuals_mut().selection.bg_fill, MARKED);
     ui.put(r.shrink2(vec2(12.0, 4.0)), edit).request_focus();
+    ui.visuals_mut().selection.bg_fill = before;
 }
 
 /// The main button: round ends and a shadow. True when clicked.
@@ -110,6 +236,7 @@ pub fn pill(ui: &mut Ui, text: &str) -> bool {
     let below = ui.painter().add(egui::Shape::Noop);
     let resp = ui.add(button);
     ui.painter().set(below, shadow(18.0, 0.45).as_shape(resp.rect, 18.0));
+    focus_line(ui, &resp, 19.0);
     resp.clicked()
 }
 
@@ -155,7 +282,7 @@ pub fn chrome(ui: &mut Ui, window: Rect) {
     let toggle = ViewportCommand::Maximized(!maximized);
 
     let bar = Rect::from_min_size(window.min, vec2(window.width(), BAR));
-    let strip = ui.interact(bar, Id::new("bar"), Sense::click_and_drag());
+    let strip = ui.interact(bar, Id::new("bar"), CLICK_AND_DRAG);
     let edge = if maximized { None } else { window_edge(&ctx, window) };
     if let Some(direction) = edge {
         ctx.set_cursor_icon(match direction {
@@ -181,7 +308,7 @@ pub fn chrome(ui: &mut Ui, window: Rect) {
         let size = vec2(44.0, BAR);
         let min = pos2(bar.right() - size.x * (i + 1) as f32, bar.top());
         let rect = Rect::from_min_size(min, size);
-        let resp = ui.interact(rect, Id::new(("window button", i)), Sense::click());
+        let resp = ui.interact(rect, Id::new(("window button", i)), CLICK);
         if resp.hovered() {
             let fill = if i == 0 { Color32::from_rgb(196, 43, 28) } else { Color32::from_black_alpha(18) };
             ui.painter().rect_filled(rect, 0.0, fill);

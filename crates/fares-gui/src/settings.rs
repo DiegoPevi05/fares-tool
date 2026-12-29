@@ -1,12 +1,16 @@
 //! Small window to choose the shortcuts that open the menu and that go back.
 
-use eframe::egui::{self, Event, Key, PointerButton, RichText, ViewportCommand};
+use eframe::egui::{self, Event, PointerButton, RichText, ViewportCommand};
 
+use crate::nav::{is_fixed, OwnKeys, OWN};
+#[cfg(windows)]
 use crate::platform;
-use crate::shortcut::{Button, Shortcut, Shortcuts};
+use crate::shortcut::{key_name, virtual_key, Button, Shortcut, Shortcuts};
 use crate::theme::{self, ERROR, INK, MUTED, SURFACE};
+use crate::window;
 
 const TITLE: &str = "Fares - Shortcut";
+const SIZE: [f32; 2] = [460.0, if cfg!(windows) { 640.0 } else { 300.0 }];
 /// Title while waiting for a shortcut. Tells the launcher to leave the buttons to this window.
 pub const RECORDING: &str = "Fares - Recording";
 
@@ -15,7 +19,8 @@ pub fn run(taken: Option<bool>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size([460.0, 430.0])
+            .with_icon(crate::window::icon())
+            .with_inner_size(SIZE)
             .with_resizable(false),
         centered: true,
         ..Default::default()
@@ -32,9 +37,18 @@ pub fn run(taken: Option<bool>) -> eframe::Result<()> {
                 let key = key.map(|k| k.to_string()).unwrap_or_default();
                 (false, format!("{key} is used by another program. Choose a different one."))
             });
-            Ok(Box::new(Settings { current, recording: taken.map(|back| Slot { back, mouse: false }), message }))
+            Ok(Box::new(Settings { current, recording: taken.map(|back| Slot { back, mouse: false }), ring: None, message }))
         }),
     )
+}
+
+#[cfg(windows)]
+use platform::is_available;
+
+/// The desktop has the shortcuts there.
+#[cfg(not(windows))]
+fn is_available(_: Shortcut) -> bool {
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,7 +72,20 @@ struct Settings {
     current: Shortcuts,
     /// Waiting for a key or a mouse button for this one
     recording: Option<Slot>,
+    /// Waiting for a key for the ring, by its number in `OWN`
+    ring: Option<usize>,
     message: Option<(bool, String)>,
+}
+
+/// Ready-made keys for the ring: up, down, left, right.
+const PRESETS: [(&str, Option<[u8; 4]>); 3] = [("Arrows only", None), ("W A S D", Some(*b"WSAD")), ("H J K L", Some(*b"KJHL"))];
+
+fn preset(keys: Option<[u8; 4]>) -> OwnKeys {
+    let mut out = [None; 6];
+    for (to, k) in out.iter_mut().zip(keys.into_iter().flatten()) {
+        *to = Some(k as u16);
+    }
+    out
 }
 
 impl Settings {
@@ -70,7 +97,7 @@ impl Settings {
         } else if !same && all.all().contains(&Some(new)) {
             let what = if slot.back { "opens the menu" } else { "goes back" };
             self.message = Some((false, format!("{new} already {what}.")));
-        } else if !same && !platform::is_available(new) {
+        } else if !same && !is_available(new) {
             self.message = Some((false, format!("{new} is used by another program.")));
         } else {
             *slot.of(&mut all) = Some(new);
@@ -83,7 +110,7 @@ impl Settings {
         self.message = Some(match all.save() {
             Ok(()) => {
                 self.current = all;
-                self.recording = None;
+                (self.recording, self.ring) = (None, None);
                 (true, done)
             }
             Err(e) => (false, format!("Could not save: {e}")),
@@ -106,6 +133,7 @@ impl Settings {
             ui.add_sized([180.0, 30.0], egui::Label::new(text));
             if ui.button(if recording { "Cancel" } else { "Change" }).clicked() {
                 self.recording = (!recording).then_some(slot);
+                self.ring = None;
                 self.message = None;
             }
             // One that opens the menu has to stay.
@@ -118,12 +146,75 @@ impl Settings {
         });
     }
 
+    /// A key for the ring was pressed.
+    fn apply_ring(&mut self, i: usize, key: u16) {
+        let taken = self.current.ring.iter().position(|k| *k == Some(key)).filter(|n| *n != i);
+        if is_fixed(key) {
+            self.message = Some((false, format!("{} always works in the ring. Choose another key.", key_name(key))));
+        } else if let Some(n) = taken {
+            self.message = Some((false, format!("{} is already for {}.", key_name(key), OWN[n].1)));
+        } else {
+            let mut all = self.current;
+            all.ring[i] = Some(key);
+            self.save(all, format!("Saved. {} is for {} in the ring.", key_name(key), OWN[i].1));
+        }
+    }
+
+    fn ring_keys(&mut self, ui: &mut egui::Ui) {
+        ui.label("Move around the ring with");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (name, keys) in PRESETS {
+                let keys = preset(keys);
+                let mut all = self.current;
+                if ui.selectable_label(all.ring == keys, name).clicked() {
+                    all.ring = keys;
+                    self.save(all, format!("Saved. {name}."));
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (i, (_, name)) in OWN.into_iter().enumerate() {
+                ui.vertical(|ui| {
+                    ui.set_width(62.0);
+                    ui.weak(name);
+                    let text = match self.current.ring[i] {
+                        _ if self.ring == Some(i) => "Key…".into(),
+                        Some(k) => key_name(k),
+                        None => "+".into(),
+                    };
+                    let button = egui::Button::new(text).min_size([62.0, 28.0].into());
+                    if ui.add(button).on_hover_text("Click, then press a key").clicked() {
+                        self.ring = (self.ring != Some(i)).then_some(i);
+                        self.recording = None;
+                        self.message = None;
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+        ui.weak("Arrows, Enter, Backspace, Tab and the numbers 1 to 6 always work. In every window F1 shows its keys.");
+    }
+
     fn frame(&mut self, ctx: &egui::Context) {
         let before = self.recording;
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.recording.take().is_none() {
+        let waiting = self.recording.is_some() || self.ring.is_some();
+        if window::escape(ctx, waiting) {
+            if !waiting {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
+            }
+            (self.recording, self.ring) = (None, None);
+        }
+        if let Some(i) = self.ring {
+            let key = |e: &Event| match e {
+                Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !modifiers.any() => virtual_key(*key),
+                _ => None,
+            };
+            if let Some(key) = ctx.input(|input| input.events.iter().find_map(key)) {
+                self.apply_ring(i, key);
             }
         }
         if let Some(slot) = self.recording {
@@ -135,24 +226,44 @@ impl Settings {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(SURFACE).inner_margin(24.0))
             .show(ctx, |ui| {
-                for (back, title) in [(false, "Open the Fares menu with"), (true, "Go back with")] {
-                    ui.label(title);
-                    ui.add_space(4.0);
-                    self.row(ui, Slot { back, mouse: false });
-                    self.row(ui, Slot { back, mouse: true });
-                    ui.add_space(8.0);
-                }
-                ui.weak("Back returns to the previous ring. With the menu closed, it opens the ring you used last and closes the Fares window in use.");
-                ui.add_space(8.0);
-                ui.weak("Examples: Ctrl+Alt+F or F9; middle button, side buttons or Ctrl+middle button.");
-                ui.add_space(8.0);
-                if let Some((ok, message)) = &self.message {
-                    ui.colored_label(if *ok { INK } else { ERROR }, message);
-                }
+                self.content(ui);
+                #[cfg(test)]
+                ctx.data_mut(|d| d.insert_temp("used".into(), ui.min_rect().max.to_vec2()));
             });
+        window::help(ctx, &[("Enter", "Press a button")]);
         if self.recording != before {
             let title = if self.recording.is_some() { RECORDING } else { TITLE };
             ctx.send_viewport_cmd(ViewportCommand::Title(title.into()));
+        }
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui) {
+        if cfg!(not(windows)) {
+            ui.label("Open the Fares menu with");
+            ui.weak("The key is in the settings of your desktop: Keyboard > Shortcuts > Fares. The installer uses Ctrl+Alt+F.");
+            ui.add_space(14.0);
+            self.ring_keys(ui);
+            ui.add_space(8.0);
+            if let Some((ok, message)) = &self.message {
+                ui.colored_label(if *ok { INK } else { ERROR }, message);
+            }
+            return;
+        }
+        for (back, title) in [(false, "Open the Fares menu with"), (true, "Go back with")] {
+            ui.label(title);
+            ui.add_space(4.0);
+            self.row(ui, Slot { back, mouse: false });
+            self.row(ui, Slot { back, mouse: true });
+            ui.add_space(8.0);
+        }
+        self.ring_keys(ui);
+        ui.add_space(12.0);
+        ui.weak("Back returns to the previous ring. With the menu closed, it opens the ring you used last and closes the Fares window in use.");
+        ui.add_space(8.0);
+        ui.weak("Examples: Ctrl+Alt+F or F9; middle button, side buttons or Ctrl+middle button.");
+        ui.add_space(8.0);
+        if let Some((ok, message)) = &self.message {
+            ui.colored_label(if *ok { INK } else { ERROR }, message);
         }
     }
 }
@@ -182,18 +293,10 @@ fn recorded(event: &Event) -> Option<Shortcut> {
     Some(Shortcut { ctrl: m.ctrl, alt: m.alt, shift: m.shift, win: false, button })
 }
 
-/// Reuses the parser: egui names letters, digits, F-keys, Space and Insert
-/// the same way we do. The modifier only makes a bare letter acceptable.
-fn virtual_key(key: Key) -> Option<u16> {
-    match format!("Ctrl+{}", key.name()).parse::<Shortcut>().ok()?.button {
-        Button::Key(vk) => Some(vk),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::Key;
 
     fn frame(ui: &mut Settings, ctx: &egui::Context, events: Vec<Event>) -> Vec<ViewportCommand> {
         let out = ctx.run(egui::RawInput { events, ..Default::default() }, |c| ui.frame(c));
@@ -201,10 +304,24 @@ mod tests {
     }
 
     #[test]
+    fn everything_fits_in_the_window() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(theme::visuals());
+        let message = Some((false, "Ctrl+Alt+F is used by another program. Choose a different one.".into()));
+        let mut ui = Settings { current: Shortcuts::default(), recording: None, ring: None, message };
+        for _ in 0..3 {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE.into()));
+            let _ = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |c| ui.frame(c));
+        }
+        let used = ctx.data(|d| d.get_temp::<egui::Vec2>("used".into())).unwrap();
+        assert!(used.x <= SIZE[0] - 24.0 && used.y <= SIZE[1] - 20.0, "{used:?}");
+    }
+
+    #[test]
     fn one_shortcut_cannot_do_two_things() {
         let (ctx, slot) = (egui::Context::default(), Slot { back: true, mouse: true });
         let current = Shortcuts { mouse: "Mouse5".parse().ok(), ..Default::default() };
-        let mut ui = Settings { current, recording: Some(slot), message: None };
+        let mut ui = Settings { current, recording: Some(slot), ring: None, message: None };
         let modifiers = egui::Modifiers::NONE;
         let (pos, button) = (egui::Pos2::ZERO, PointerButton::Extra2);
         frame(&mut ui, &ctx, vec![Event::PointerButton { pos, button, pressed: true, modifiers }]);
@@ -216,7 +333,7 @@ mod tests {
     fn escape_stops_waiting_and_then_closes() {
         let ctx = egui::Context::default();
         let slot = Slot { back: true, mouse: false };
-        let mut ui = Settings { current: Shortcuts::default(), recording: Some(slot), message: None };
+        let mut ui = Settings { current: Shortcuts::default(), recording: Some(slot), ring: None, message: None };
         let modifiers = egui::Modifiers::NONE;
         let key = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers };
         let commands = frame(&mut ui, &ctx, vec![key(true), key(false)]);
@@ -226,11 +343,19 @@ mod tests {
     }
 
     #[test]
-    fn maps_egui_keys() {
-        assert_eq!(virtual_key(Key::F), Some(0x46));
-        assert_eq!(virtual_key(Key::Num3), Some(0x33));
-        assert_eq!(virtual_key(Key::F9), Some(0x78));
-        assert_eq!(virtual_key(Key::Space), Some(0x20));
-        assert_eq!(virtual_key(Key::Escape), None);
+    fn keys_of_the_ring_cannot_mean_two_things() {
+        let mut current = Shortcuts::default();
+        current.ring = preset(Some(*b"KJHL"));
+        let mut ui = Settings { current, recording: None, ring: Some(4), message: None };
+        for key in [b'K', b'1', b' '] {
+            ui.apply_ring(4, key as u16);
+            assert!(ui.message.take().is_some_and(|m| !m.0) && ui.ring == Some(4) && ui.current == current);
+        }
+        // Esc stops waiting, and only then closes.
+        let ctx = egui::Context::default();
+        let modifiers = egui::Modifiers::NONE;
+        let esc = || vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers }];
+        assert!(!frame(&mut ui, &ctx, esc()).contains(&ViewportCommand::Close) && ui.ring.is_none());
+        assert!(frame(&mut ui, &ctx, esc()).contains(&ViewportCommand::Close));
     }
 }

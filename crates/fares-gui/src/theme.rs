@@ -55,6 +55,8 @@ pub fn visuals() -> egui::Visuals {
         state.rounding = Rounding::same(6.0);
         state.expansion = 0.0;
     }
+    // Also where the keyboard is, after Tab
+    w.active.bg_stroke = Stroke::new(1.5_f32, INK);
     w.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
     v
 }

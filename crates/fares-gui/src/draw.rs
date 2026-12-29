@@ -8,6 +8,7 @@ use eframe::egui::{
 use tool_image::{Mark, MarkShape, Point};
 
 use crate::theme::{self, circle_shadow, INK, LINE, SURFACE};
+use crate::window::{arrow, cycle, focus_line};
 
 /// Room the tool panel needs below the image.
 pub const PANEL: f32 = 144.0;
@@ -57,12 +58,17 @@ pub struct Marks {
     style: Style,
     drag: Option<Drag>,
     size: Point,
+    /// Moved with the keyboard last, and when
+    nudged: Option<(usize, f64)>,
 }
+
+/// Moves with the keyboard closer together than this are undone together.
+const TOGETHER: f64 = 1.0;
 
 impl Marks {
     pub fn new() -> Self {
         let style = Style { shape: MarkShape::Rect, color: COLORS[0].1, filled: false, width: 1 };
-        Self { list: vec![], undo: vec![], selected: None, style, drag: None, size: [1.0; 2] }
+        Self { list: vec![], undo: vec![], selected: None, style, drag: None, size: [1.0; 2], nudged: None }
     }
 
     /// Start over on another image; color and shape stay chosen.
@@ -95,6 +101,7 @@ impl Marks {
     fn undo(&mut self) {
         if let Some(list) = self.undo.pop() {
             self.list = list;
+            self.nudged = None;
             self.deselect();
         }
     }
@@ -117,6 +124,72 @@ impl Marks {
             })
             .unwrap_or(1);
         self.style = Style { shape: m.shape, color: m.color, filled: m.filled, width };
+    }
+
+    /// Drawing without the mouse.
+    pub fn key(&mut self, key: Key, m: Modifiers, now: f64) {
+        if self.drag.is_some() || m.command && arrow(key).is_none() {
+            return;
+        }
+        let mut style = self.style;
+        match key {
+            Key::Num1 => style.shape = MarkShape::Rect,
+            Key::Num2 => style.shape = MarkShape::Ellipse,
+            Key::Num3 => style.shape = MarkShape::Arrow,
+            Key::C => style.color = cycle(&COLORS.map(|c| c.1), style.color, m.shift),
+            Key::B => style.filled = !style.filled,
+            Key::W => style.width = cycle(&[0, 1, 2], style.width, m.shift),
+            Key::Space => return self.add_in_the_middle(),
+            Key::N if !self.list.is_empty() => {
+                let all: Vec<usize> = (0..self.list.len()).collect();
+                let next = self.selected.map_or(all.len() - 1, |i| cycle(&all, i, m.shift));
+                return self.select(next);
+            }
+            _ => {
+                if let Some(way) = arrow(key) {
+                    let step = if m.command { 1.0 } else { (self.size[0].max(self.size[1]) / 60.0).round().max(1.0) };
+                    self.nudge(way.map(|v| v as f32 * step), m.shift, now);
+                }
+                return;
+            }
+        }
+        if style != self.style {
+            self.restyle(style);
+        }
+    }
+
+    fn add_in_the_middle(&mut self) {
+        self.remember();
+        let (s, [w, h]) = (self.style, self.size);
+        let mut points = [[w * 0.375, h * 0.375], [w * 0.625, h * 0.625]];
+        if s.shape == MarkShape::Arrow {
+            // Pointing up to the right, at the middle
+            points = [[w * 0.3, h * 0.7], [w * 0.5, h * 0.5]];
+        }
+        let width = self.width(s.width);
+        self.list.push(Mark { shape: s.shape, points, color: s.color, filled: s.filled, width });
+        self.selected = Some(self.list.len() - 1);
+        self.nudged = None;
+    }
+
+    /// Move the selected one, or with `resize` its second corner or the tip.
+    fn nudge(&mut self, by: Point, resize: bool, now: f64) {
+        let Some(i) = self.selected else { return };
+        if !self.nudged.is_some_and(|(n, t)| n == i && now - t < TOGETHER) {
+            self.remember();
+        }
+        self.nudged = Some((i, now));
+        let [min, max] = self.list[i].bounds();
+        let points = &mut self.list[i].points;
+        for axis in 0..2 {
+            if resize {
+                points[1][axis] = (points[1][axis] + by[axis]).clamp(0.0, self.size[axis]);
+            } else {
+                let delta = by[axis].clamp(-min[axis], (self.size[axis] - max[axis]).max(-min[axis]));
+                points[0][axis] += delta;
+                points[1][axis] += delta;
+            }
+        }
     }
 
     /// Mouse and keyboard. `image` is where the picture is on screen, `scale`
@@ -405,6 +478,7 @@ pub fn button(
     };
     ui.painter().rect_filled(r, 6.0, fill);
     icon(ui.painter(), r.center(), ink);
+    focus_line(ui, &resp, 7.0);
     resp.on_hover_text(name).clicked()
 }
 
@@ -416,6 +490,7 @@ fn swatch(ui: &mut Ui, on: bool, name: &str, color: [u8; 3]) -> bool {
         p.circle_stroke(c, 10.0, Stroke::new(1.6_f32, ring));
     }
     p.circle(c, 7.0, rgb(color), Stroke::new(1.0_f32, Color32::from_black_alpha(50)));
+    focus_line(ui, &resp, 7.0);
     resp.on_hover_text(name).clicked()
 }
 

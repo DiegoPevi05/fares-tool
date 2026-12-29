@@ -5,6 +5,10 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use eframe::egui::Key;
+
+use crate::nav::{is_fixed, OwnKeys, OWN};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     /// Windows virtual-key code (letters, digits, F1-F24, Space, Insert).
@@ -57,20 +61,27 @@ pub struct Shortcuts {
     /// To the previous ring, or to the last one with the menu closed.
     pub back_key: Option<Shortcut>,
     pub back_mouse: Option<Shortcut>,
+    /// More keys to move around the ring
+    pub ring: OwnKeys,
 }
 
 const BACK: Shortcut = Shortcut { ctrl: false, alt: false, shift: false, win: false, button: Button::Mouse4 };
 
 impl Default for Shortcuts {
     fn default() -> Self {
-        Self { key: Some(Shortcut::default()), mouse: None, back_key: None, back_mouse: Some(BACK) }
+        Self { key: Some(Shortcut::default()), mouse: None, back_key: None, back_mouse: Some(BACK), ring: [None; 6] }
     }
 }
 
 impl Shortcuts {
     pub fn file() -> Option<PathBuf> {
-        let base = std::env::var_os("APPDATA")?;
-        Some(PathBuf::from(base).join("fares").join("shortcut.txt"))
+        #[cfg(windows)]
+        let base = PathBuf::from(std::env::var_os("APPDATA")?);
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
+        Some(base.join("fares").join("shortcut.txt"))
     }
 
     /// The saved shortcuts, or the default if there are none or they are invalid.
@@ -79,7 +90,7 @@ impl Shortcuts {
     }
 
     pub fn save(self) -> std::io::Result<()> {
-        let path = Self::file().ok_or_else(|| std::io::Error::other("APPDATA is not set"))?;
+        let path = Self::file().ok_or_else(|| std::io::Error::other("the settings folder is unknown"))?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -103,7 +114,12 @@ impl Shortcuts {
                 "mouse" => out.mouse = mouse,
                 "back-keyboard" => out.back_key = key,
                 "back-mouse" => out.back_mouse = mouse,
-                _ => {}
+                other => {
+                    let ring = other.strip_prefix("ring-");
+                    if let Some(i) = ring.and_then(|n| OWN.iter().position(|o| o.1.eq_ignore_ascii_case(n))) {
+                        out.ring[i] = key_code(value).filter(|k| !is_fixed(*k) && !out.ring.contains(&Some(*k)));
+                    }
+                }
             }
         }
         if out.key.is_none() && out.mouse.is_none() {
@@ -122,6 +138,11 @@ impl fmt::Display for Shortcuts {
             match s {
                 Some(s) => writeln!(f, "{name}={s}")?,
                 None => writeln!(f, "{name}=none")?,
+            }
+        }
+        for (key, (_, name)) in self.ring.iter().zip(OWN) {
+            if let Some(key) = key {
+                writeln!(f, "ring-{}={}", name.to_lowercase(), key_name(*key))?;
             }
         }
         Ok(())
@@ -191,6 +212,24 @@ impl FromStr for Shortcut {
     }
 }
 
+/// One key by itself, such as "K" or "F9".
+pub fn key_code(name: &str) -> Option<u16> {
+    // The modifier only makes a bare letter acceptable.
+    match format!("Ctrl+{}", name.trim()).parse::<Shortcut>().ok()?.button {
+        Button::Key(vk) => Some(vk),
+        _ => None,
+    }
+}
+
+pub fn key_name(vk: u16) -> String {
+    Shortcut { ctrl: false, alt: false, shift: false, win: false, button: Button::Key(vk) }.to_string()
+}
+
+/// egui names letters, digits, F-keys, Space and Insert the same way we do.
+pub fn virtual_key(key: Key) -> Option<u16> {
+    key_code(key.name())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +267,26 @@ mod tests {
             let t = Shortcuts { back_key, back_mouse, ..old };
             assert_eq!(Shortcuts::parse(&t.to_string()), t);
         }
+    }
+
+    #[test]
+    fn keys_for_the_ring_are_saved_too() {
+        let mut s = Shortcuts::default();
+        s.ring = [Some(b'K' as u16), Some(b'J' as u16), Some(b'H' as u16), Some(b'L' as u16), Some(0x78), None];
+        assert!(s.to_string().contains("ring-up=K\n") && s.to_string().contains("ring-choose=F9\n"));
+        assert_eq!(Shortcuts::parse(&s.to_string()), s);
+        // Not twice, and not one that does something already
+        let odd = Shortcuts::parse("ring-up=K\nring-down=K\nring-left=1\nring-right=Mouse4\nring-wrong=X\n");
+        assert_eq!(odd.ring, [Some(b'K' as u16), None, None, None, None, None]);
+    }
+
+    #[test]
+    fn maps_egui_keys() {
+        assert_eq!(virtual_key(Key::F), Some(0x46));
+        assert_eq!(virtual_key(Key::Num3), Some(0x33));
+        assert_eq!(virtual_key(Key::F9), Some(0x78));
+        assert_eq!(virtual_key(Key::Space), Some(0x20));
+        assert_eq!(virtual_key(Key::Escape), None);
     }
 
     #[test]

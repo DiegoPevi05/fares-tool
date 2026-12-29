@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::mpsc;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Key, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
+    self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Key, Rect, ScrollArea, Stroke, Ui, Vec2,
     ViewportCommand,
 };
 use tool_code::projects::{self, App, Known, List, Project};
@@ -21,6 +21,7 @@ const BUTTON: Vec2 = vec2(78.0, 30.0);
 
 /// Open a project and remember it as the last one used.
 pub fn open(list: &List, project: &Project, app: App) -> Result<(), String> {
+    #[cfg(windows)]
     crate::platform::allow_foreground_any();
     project.open(app)?;
     list.used(project);
@@ -34,7 +35,7 @@ pub fn run() -> eframe::Result<()> {
         "Fares Projects",
         options,
         Box::new(|cc| {
-            let list = List::of_user().ok_or("LOCALAPPDATA is not set")?;
+            let list = List::of_user().ok_or("the folder for data is unknown")?;
             let mut p = Projects::new(&cc.egui_ctx, list);
             p.refresh(&cc.egui_ctx);
             Ok(Box::new(p))
@@ -111,7 +112,7 @@ impl Projects {
 
     /// True if a folder has to be chosen.
     fn frame(&mut self, ctx: &egui::Context) -> bool {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if window::escape(ctx, true) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return false;
         }
@@ -129,9 +130,7 @@ impl Projects {
         if !shown.iter().any(|k| Some(&k.project) == self.current.as_ref()) {
             self.current = shown.first().map(|k| k.project.clone());
         }
-        self.keys(ctx, &shown);
-
-        let mut add = false;
+        let mut add = self.keys(ctx, &shown);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE)).show(ctx, |ui| {
             let whole = ui.max_rect();
             let top = Rect::from_min_size(whole.min + vec2(0.0, BAR), vec2(whole.width(), SEARCH));
@@ -143,15 +142,26 @@ impl Projects {
             } else {
                 self.cards(ui, area, &shown);
             }
-            add = self.foot(ui, Rect::from_min_max(area.left_bottom(), whole.max));
+            add |= self.foot(ui, Rect::from_min_max(area.left_bottom(), whole.max));
             window::chrome(ui, whole);
         });
         self.toast.show(ctx, false);
+        window::help(ctx, &[
+            ("Type", "Search"),
+            ("Up, Down", "Choose a project"),
+            ("Tab, Shift + Tab", "Choose how to open it"),
+            ("Enter", "Open"),
+            ("Ctrl + 1 to 6", "Open at once"),
+            ("Ctrl + O", "Add a folder"),
+            ("Ctrl + Del", "Remove an added one"),
+        ]);
         add
     }
 
-    fn keys(&mut self, ctx: &egui::Context, shown: &[Known]) {
+    /// True if a folder has to be chosen.
+    fn keys(&mut self, ctx: &egui::Context, shown: &[Known]) -> bool {
         let pressed = |k| ctx.input(|i| i.key_pressed(k));
+        let m = ctx.input(|i| i.modifiers);
         let at = shown.iter().position(|k| Some(&k.project) == self.current.as_ref()).unwrap_or(0);
         let to = if pressed(Key::ArrowDown) {
             at + 1
@@ -165,11 +175,24 @@ impl Projects {
             self.follow = true;
         }
         if pressed(Key::Tab) {
-            self.app = (self.app + 1) % App::ALL.len();
+            let more = if m.shift { App::ALL.len() - 1 } else { 1 };
+            self.app = (self.app + more) % App::ALL.len();
         }
         if pressed(Key::Enter) {
             self.open(ctx, App::ALL[self.app]);
         }
+        if !m.command {
+            return false;
+        }
+        let numbers = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        if let Some(i) = numbers.into_iter().position(pressed) {
+            self.app = i;
+            self.open(ctx, App::ALL[i]);
+        }
+        if let (true, Some(k)) = (pressed(Key::Delete), shown.get(to).filter(|k| k.added)) {
+            self.all = self.list.remove(&k.project);
+        }
+        pressed(Key::O)
     }
 
     fn cards(&mut self, ui: &mut Ui, area: Rect, shown: &[Known]) {
@@ -182,7 +205,7 @@ impl Projects {
             for k in shown {
                 let open = Some(&k.project) == current.as_ref();
                 let size = vec2(area.width(), if open { OPEN } else { CLOSED });
-                let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                let (r, resp) = ui.allocate_exact_size(size, window::CLICK);
                 let r = r.shrink2(vec2(MARGIN, 0.0));
                 if open && std::mem::take(&mut self.follow) {
                     ui.scroll_to_rect(r.expand(10.0), None);
@@ -221,7 +244,7 @@ impl Projects {
         let folder = path[..path.len() - k.project.name().len().min(path.len())].trim_end_matches(['/', '\\']);
         let room = right - name.max.x - 12.0;
         if room > 40.0 {
-            let job = crate::clipboard::lines(folder, 12.0, MUTED, room, 1, false);
+            let job = crate::clip::lines(folder, 12.0, MUTED, room, 1, false);
             let galley = ui.fonts(|f| f.layout_job(job));
             p.galley(pos2(name.max.x + 12.0, row.center().y - galley.size().y / 2.0 + 1.0), galley, MUTED);
         }
@@ -244,7 +267,7 @@ impl Projects {
         } else if self.looking {
             "Looking for projects…"
         } else {
-            "Up/Down choose  ·  Tab and Enter open"
+            "Up/Down choose  ·  Tab and Enter open  ·  F1 for keys"
         };
         p.text(r.left_center() + vec2(MARGIN, 0.0), Align2::LEFT_CENTER, hint, FontId::proportional(12.5), MUTED);
         let place = Rect::from_center_size(r.right_center() - vec2(MARGIN + 48.0, 0.0), vec2(96.0, 28.0));
@@ -266,7 +289,7 @@ fn button_place(card: Rect, i: usize) -> Rect {
 }
 
 fn text_button(ui: &Ui, place: Rect, id: &str, text: &str, marked: bool) -> egui::Response {
-    let resp = ui.interact(place, Id::new(("button", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let resp = ui.interact(place, Id::new(("button", id)), window::CLICK).on_hover_cursor(CursorIcon::PointingHand);
     let fill = if resp.hovered() { Color32::from_gray(225) } else { Color32::from_gray(240) };
     let edge = if marked { Stroke::new(1.5_f32, INK) } else { Stroke::NONE };
     ui.painter().rect(place, 7.0, fill, edge);
@@ -278,6 +301,7 @@ fn text_button(ui: &Ui, place: Rect, id: &str, text: &str, marked: bool) -> egui
 pub fn side(place: &Place) -> String {
     match place {
         Place::Windows => "Windows".into(),
+        Place::Wsl(name) if cfg!(not(windows)) => name.clone(),
         Place::Wsl(name) => format!("WSL · {name}"),
     }
 }
@@ -301,23 +325,24 @@ mod tests {
     const WINDOW: Vec2 = vec2(600.0, 640.0);
 
     #[test]
+    #[cfg(windows)]
     fn searches_and_chooses() {
         let file = std::env::temp_dir().join(format!("fares-list-{}.txt", std::process::id()));
         std::fs::write(&file, "0\t9\t0\twsl:Ubuntu\t/home/me/shop\n0\t5\t0\twindows\tC:\\dev\\shop\n0\t3\t0\twindows\tC:\\dev\\blog\n").unwrap();
         let ctx = egui::Context::default();
         let mut ui = Projects::new(&ctx, List::at(file.clone()));
-        let mut time = 0.0;
-        let mut send = |ui: &mut Projects, events: Vec<Event>| {
-            time += 0.05;
+        let time = std::cell::Cell::new(0.0);
+        let send = |ui: &mut Projects, events: Vec<Event>| {
+            time.set(time.get() + 0.05);
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, WINDOW));
-            let _ = ctx.run(RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |c| {
+            let _ = ctx.run(RawInput { screen_rect, time: Some(time.get()), events, ..Default::default() }, |c| {
                 ui.frame(c);
             });
         };
         let path = |ui: &Projects| ui.current.as_ref().unwrap().path.clone();
         send(&mut ui, vec![]);
         assert_eq!(path(&ui), "/home/me/shop", "the most recent one");
-        let mut click = |ui: &mut Projects, pos: Pos2| {
+        let click = |ui: &mut Projects, pos: Pos2| {
             let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
             for e in [vec![Event::PointerMoved(pos)], vec![], vec![press(true)], vec![press(false)], vec![]] {
                 send(ui, e);
@@ -329,6 +354,23 @@ mod tests {
         send(&mut ui, vec![Event::Text("win SHOP".into())]);
         send(&mut ui, vec![]);
         assert_eq!((ui.shown().len(), path(&ui)), (1, r"C:\dev\shop".into()));
+        // Keys only: the other way to open it, and another project
+        ui.search.clear();
+        let key = |key, modifiers| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        let press_key = |ui: &mut Projects, k, modifiers| {
+            time.set(time.get() + 0.05);
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, WINDOW));
+            let mut add = false;
+            let input = RawInput { screen_rect, time: Some(time.get()), modifiers, events: key(k, modifiers), ..Default::default() };
+            let _ = ctx.run(input, |c| add = ui.frame(c));
+            add
+        };
+        press_key(&mut ui, Key::Tab, Modifiers::SHIFT);
+        assert_eq!(App::ALL[ui.app], App::Web);
+        press_key(&mut ui, Key::Tab, Modifiers::NONE);
+        press_key(&mut ui, Key::ArrowUp, Modifiers::NONE);
+        assert_eq!((path(&ui), ui.app), ("/home/me/shop".into(), 0));
+        assert!(press_key(&mut ui, Key::O, Modifiers::CTRL | Modifiers::COMMAND), "asks for a folder");
         ui.search.clear();
         ui.add(Path::new(r"\\wsl.localhost\Ubuntu\srv\new"));
         send(&mut ui, vec![]);
@@ -338,7 +380,7 @@ mod tests {
         send(&mut ui, vec![]);
         let at = ui.shown().iter().position(|k| Some(&k.project) == ui.current.as_ref()).unwrap() as f32;
         let card = Rect::from_min_size(pos2(MARGIN, list + at * (CLOSED + 6.0)), vec2(WINDOW.x - 2.0 * MARGIN, OPEN));
-        let mut press = |ui: &mut Projects, pos: Pos2| {
+        let press = |ui: &mut Projects, pos: Pos2| {
             let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
             for e in [vec![Event::PointerMoved(pos)], vec![], vec![press(true)], vec![press(false)]] {
                 send(ui, e);

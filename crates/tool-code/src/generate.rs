@@ -2,15 +2,23 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-use windows::Win32::System::SystemInformation::GetSystemTime;
-
 /// Without characters that look alike, such as 0 and O.
 const SETS: [&[u8]; 4] =
     [b"abcdefghijkmnopqrstuvwxyz", b"ABCDEFGHJKLMNPQRSTUVWXYZ", b"23456789", b"!@#$%&*-_=+?"];
 const LENGTH: usize = 20;
 
+#[cfg(not(windows))]
 fn random<const N: usize>() -> [u8; N] {
+    use std::io::Read;
+    let mut out = [0; N];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut out));
+    assert!(read.is_ok(), "the system gives no random numbers");
+    out
+}
+
+#[cfg(windows)]
+fn random<const N: usize>() -> [u8; N] {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
     let mut out = [0; N];
     let status = unsafe { BCryptGenRandom(None, &mut out, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     assert!(status.is_ok(), "Windows gives no random numbers");
@@ -51,13 +59,46 @@ pub fn unix_time() -> String {
 
 /// ISO 8601, in UTC
 pub fn date() -> String {
-    let t = unsafe { GetSystemTime() };
-    format!("{}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+    date_of(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+}
+
+fn date_of(seconds: u64) -> String {
+    let (mut days, time) = (seconds / 86400, seconds % 86400);
+    let leap = |y: u64| y % 4 == 0 && y % 100 != 0 || y % 400 == 0;
+    let mut year = 1970;
+    while days >= 365 + u64::from(leap(year)) {
+        days -= 365 + u64::from(leap(year));
+        year += 1;
+    }
+    let mut month = 1;
+    for length in [31, 28 + u64::from(leap(year)), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if days < length {
+            break;
+        }
+        days -= length;
+        month += 1;
+    }
+    let (h, m, s) = (time / 3600, time / 60 % 60, time % 60);
+    format!("{year}-{month:02}-{:02}T{h:02}:{m:02}:{s:02}Z", days + 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_are_right() {
+        for (t, text) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_399, "2000-02-28T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_709_251_199, "2024-02-29T23:59:59Z"),
+            (1_735_689_599, "2024-12-31T23:59:59Z"),
+            (1_798_502_400, "2026-12-29T00:00:00Z"),
+        ] {
+            assert_eq!(date_of(t), text);
+        }
+    }
 
     #[test]
     fn values_look_right() {

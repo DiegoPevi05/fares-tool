@@ -6,12 +6,14 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, pos2, text::LayoutJob, text::TextWrapping, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Id,
-    Key, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    self, pos2, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Id,
+    Key, Painter, Pos2, Rect, ScrollArea, Shape, Stroke, TextureOptions, Ui, Vec2,
     ViewportCommand,
 };
 use tool_clipboard::{Content, Entry, Store};
 
+pub use crate::clip::{lines, Clip};
+use crate::clip::{image_in, FULL};
 use crate::draw::trash_icon;
 use crate::theme::{self, ERROR, INK, LINE, MUTED, SURFACE};
 use crate::window::{self, Toast, BAR, MARGIN};
@@ -21,6 +23,8 @@ const PREVIEW: usize = 600;
 const TEXT_HEIGHT: f32 = 74.0;
 const IMAGE_HEIGHT: f32 = 116.0;
 const FOOT: f32 = 46.0;
+/// Seconds to confirm
+const SURE: f64 = 5.0;
 
 /// An entry as it is shown.
 pub enum Preview {
@@ -41,13 +45,6 @@ pub fn preview(store: &Store, entry: &Entry, max: [u32; 2]) -> Option<Preview> {
             Some(Preview::Image { full: t.full, pixels: ColorImage::from_rgba_unmultiplied(t.size, &t.rgba) })
         }
     }
-}
-
-/// A preview ready for painting.
-#[derive(Clone)]
-pub enum Clip {
-    Text(String),
-    Image([u32; 2], TextureHandle),
 }
 
 impl Clip {
@@ -102,6 +99,8 @@ struct History {
     follow: bool,
     /// The next click on "Clear" does it.
     sure: bool,
+    /// The same for Ctrl+Delete, until this time
+    sure_until: f64,
     toast: Toast,
 }
 
@@ -124,6 +123,7 @@ impl History {
             current: 0,
             follow: false,
             sure: false,
+            sure_until: 0.0,
             toast: Toast::default(),
         };
         h.look(ctx);
@@ -167,6 +167,10 @@ impl History {
                 let Some(e) = at(i) else { return };
                 self.store.pin(&e, !e.pinned);
                 self.look(ctx);
+                // It has another place now.
+                if let Some(i) = self.entries.iter().position(|n| n.id == e.id) {
+                    (self.current, self.follow) = (i, true);
+                }
             }
             Do::Remove(i) => {
                 let Some(e) = at(i) else { return };
@@ -177,7 +181,7 @@ impl History {
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if window::escape(ctx, false) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -213,24 +217,43 @@ impl History {
             self.act(ctx, what);
         }
         self.toast.show(ctx, false);
+        window::help(ctx, &[
+            ("Up, Down", "Choose"),
+            ("Enter", "Copy, and close"),
+            ("P", "Keep it, or not"),
+            ("Del", "Remove"),
+            ("Ctrl + Del, twice", "Clear all but the kept ones"),
+        ]);
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> Option<Do> {
-        let pressed = |k| ctx.input(|i| i.key_pressed(k));
+        let now = ctx.input(|i| i.time);
+        let last = self.entries.len().saturating_sub(1);
         let before = self.current;
-        if pressed(Key::ArrowDown) {
-            self.current = (self.current + 1).min(self.entries.len().saturating_sub(1));
-        } else if pressed(Key::ArrowUp) {
-            self.current = self.current.saturating_sub(1);
+        let mut todo = None;
+        for (key, m) in window::pressed(ctx) {
+            match key {
+                Key::ArrowDown => self.current = (self.current + 1).min(last),
+                Key::ArrowUp => self.current = self.current.saturating_sub(1),
+                Key::Home => self.current = 0,
+                Key::End => self.current = last,
+                Key::Enter => todo = Some(Do::Copy(self.current)),
+                Key::P => todo = Some(Do::Pin(self.current)),
+                Key::Delete if m.command && self.entries.iter().any(|e| !e.pinned) => {
+                    if now >= self.sure_until {
+                        self.sure_until = now + SURE;
+                    } else {
+                        self.sure_until = 0.0;
+                        self.store.clear();
+                        self.look(ctx);
+                    }
+                }
+                Key::Delete if !m.command => todo = Some(Do::Remove(self.current)),
+                _ => {}
+            }
         }
         self.follow |= self.current != before;
-        if pressed(Key::Enter) {
-            Some(Do::Copy(self.current))
-        } else if pressed(Key::Delete) {
-            Some(Do::Remove(self.current))
-        } else {
-            None
-        }
+        todo
     }
 
     fn list(&mut self, ui: &mut Ui, area: Rect) -> Option<Do> {
@@ -242,7 +265,7 @@ impl History {
             ui.add_space(4.0);
             for i in 0..self.entries.len() {
                 let height = if self.entries[i].image { IMAGE_HEIGHT } else { TEXT_HEIGHT };
-                let (r, resp) = ui.allocate_exact_size(vec2(area.width(), height), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(vec2(area.width(), height), window::CLICK);
                 let r = r.shrink2(vec2(MARGIN, 0.0));
                 if i == self.current && std::mem::take(&mut self.follow) {
                     ui.scroll_to_rect(r.expand(10.0), None);
@@ -296,7 +319,7 @@ impl History {
             }
             let center = pos2(r.max.x - 22.0, r.center().y + if k == 0 { -16.0 } else { 16.0 });
             let place = Rect::from_center_size(center, vec2(28.0, 28.0));
-            let b = ui.interact(place, Id::new(("clip", entry.id, k)), Sense::click());
+            let b = ui.interact(place, Id::new(("clip", entry.id, k)), window::CLICK);
             if b.hovered() {
                 p.rect_filled(place, 6.0, Color32::from_gray(232));
             }
@@ -316,19 +339,20 @@ impl History {
     fn foot(&mut self, ui: &mut Ui, r: Rect) {
         let p = ui.painter().clone();
         p.hline(r.x_range(), r.min.y, Stroke::new(1.0_f32, LINE));
-        let hint = "Click to copy  ·  Pinned ones stay";
+        let hint = "Click or Enter to copy  ·  F1 for keys";
         p.text(r.left_center() + vec2(MARGIN, 0.0), Align2::LEFT_CENTER, hint, FontId::proportional(12.5), MUTED);
         if self.entries.iter().all(|e| e.pinned) {
             return;
         }
         let place = Rect::from_center_size(r.right_center() - vec2(MARGIN + 40.0, 0.0), vec2(80.0, 28.0));
-        let resp = ui.interact(place, Id::new("clear"), Sense::click());
+        let resp = ui.interact(place, Id::new("clear"), window::CLICK);
         if resp.hovered() {
             p.rect_filled(place, 6.0, Color32::from_gray(240));
         } else {
             self.sure = false;
         }
-        let (text, color) = if self.sure { ("Sure?", ERROR) } else { ("Clear all", INK) };
+        let sure = self.sure || ui.input(|i| i.time) < self.sure_until;
+        let (text, color) = if sure { ("Sure?", ERROR) } else { ("Clear all", INK) };
         p.text(place.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), color);
         if resp.clicked() {
             if std::mem::replace(&mut self.sure, true) {
@@ -343,40 +367,6 @@ impl History {
 impl eframe::App for History {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame(ctx);
-    }
-}
-
-const FULL: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1.0, 1.0) };
-
-/// At most `rows` lines, with "…" if there is more.
-pub fn lines(text: &str, size: f32, color: Color32, width: f32, rows: usize, center: bool) -> LayoutJob {
-    let mut job = LayoutJob::simple(text.into(), FontId::proportional(size), color, width);
-    job.wrap = TextWrapping { max_width: width, max_rows: rows, break_anywhere: false, ..Default::default() };
-    if center {
-        job.halign = egui::Align::Center;
-    }
-    job
-}
-
-/// Place for an image inside `room`, never larger than it is.
-fn image_in(room: Rect, size: Vec2, align: Align2) -> Rect {
-    let scale = (room.width() / size.x).min(room.height() / size.y).min(1.0);
-    align.align_size_within_rect(size * scale, room)
-}
-
-/// In a slice of the ring.
-pub fn paint_small(p: &Painter, center: Pos2, room: Vec2, clip: &Clip, ink: Color32, opacity: f32) {
-    let room = Rect::from_center_size(center, room);
-    match clip {
-        Clip::Text(t) => {
-            let galley = p.layout_job(lines(t, 12.0, ink, room.width(), 3, true));
-            p.galley(pos2(center.x, center.y - galley.size().y / 2.0), galley, ink);
-        }
-        Clip::Image(_, texture) => {
-            let r = image_in(room, texture.size_vec2(), Align2::CENTER_CENTER);
-            p.image(texture.id(), r, FULL, Color32::WHITE.gamma_multiply(opacity));
-            p.rect_stroke(r, 1.0, Stroke::new(1.0_f32, Color32::from_gray(205).gamma_multiply(opacity)));
-        }
     }
 }
 
@@ -501,6 +491,42 @@ mod tests {
         d.time += 1.0;
         d.send(vec![]);
         assert_eq!(d.texts(), ["two", "new"]);
+    }
+
+    #[test]
+    fn works_with_the_keyboard_only() {
+        let mut d = Driver::new("keys");
+        // egui itself notices that a key was not released.
+        let event = |key, modifiers, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        let key = |d: &mut Driver, key, modifiers, repeat: bool| {
+            if !repeat {
+                d.send(vec![event(key, modifiers, false)]);
+            }
+            d.send(vec![event(key, modifiers, true)]);
+        };
+        let (none, ctrl) = (Modifiers::NONE, Modifiers::CTRL | Modifiers::COMMAND);
+        for _ in 0..2 {
+            key(&mut d, Key::ArrowDown, none, false);
+        }
+        key(&mut d, Key::P, none, false);
+        assert_eq!((d.texts(), d.ui.current), (["two", "four", "three", "one"].map(String::from).to_vec(), 0));
+        key(&mut d, Key::ArrowDown, none, false);
+        key(&mut d, Key::Delete, none, false);
+        assert_eq!(d.texts(), ["two", "three", "one"]);
+        key(&mut d, Key::Delete, ctrl, false);
+        key(&mut d, Key::Delete, ctrl, true);
+        assert_eq!(d.texts().len(), 3, "held down is not an answer");
+        d.time += SURE;
+        key(&mut d, Key::Delete, ctrl, false);
+        assert_eq!(d.texts().len(), 3, "too late, asks again");
+        key(&mut d, Key::Delete, ctrl, false);
+        assert_eq!(d.texts(), ["two"]);
+        // The list of keys goes away first.
+        key(&mut d, Key::F1, none, false);
+        key(&mut d, Key::Escape, none, false);
+        assert!(!d.closed);
+        key(&mut d, Key::Escape, none, false);
+        assert!(d.closed);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
     CAPTUREBLT, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::Com::{
@@ -43,12 +43,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::nav::{self, Nav};
 use crate::settings;
 use crate::shortcut::{Button, Shortcut, Shortcuts};
 
 const HOTKEY_MENU: i32 = 1;
 const HOTKEY_ESCAPE: i32 = 2;
 const HOTKEY_BACK: i32 = 4;
+/// The keys of the open ring, from here on
+const HOTKEY_RING: i32 = 100;
 /// Beyond any monitor layout.
 const OFFSCREEN: i32 = -30000;
 /// Thread messages, sent only to our own listener thread.
@@ -62,12 +65,15 @@ const MSG_LEFT: u32 = WM_APP + 4;
 static OPEN: AtomicBool = AtomicBool::new(false);
 
 pub enum Event {
-    /// The menu window was just placed at the cursor and shown. With true it
+    /// The menu window was just placed and shown, in the middle of the screen when
+    /// opened with the `keys`, otherwise at the cursor. With `last` it
     /// starts at the ring used last.
-    Opened(bool),
-    /// Shortcut pressed again, or Escape.
+    Opened { last: bool, keys: bool },
+    /// A key for the open ring
+    Key(Nav),
+    /// Shortcut pressed again.
     CloseRequested,
-    /// The "back" shortcut, with the menu open.
+    /// Escape or the "back" shortcut, with the menu open.
     Back,
     /// File selected in the Explorer window the user was in, if any.
     Selection(Vec<PathBuf>),
@@ -159,6 +165,8 @@ impl Listener {
     fn run(self, resident: bool, show: bool) {
         let mut active: Option<Shortcuts> = None;
         let mut hook: Option<HHOOK> = None;
+        // What the keys of the open ring do
+        let mut ring: Vec<Nav> = vec![];
         unsafe {
             if resident {
                 self.install(Shortcuts::load(), &mut active, &mut hook);
@@ -166,24 +174,36 @@ impl Listener {
                 SetTimer(None, 0, 1000, None);
             }
             if show {
-                self.show(false);
+                ring = self.show(false, false);
             }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 match (msg.message, msg.wParam.0 as i32) {
-                    (WM_HOTKEY, HOTKEY_ESCAPE) => self.send(Event::CloseRequested),
-                    (WM_HOTKEY, HOTKEY_BACK) | (MSG_BACK, _) => self.back(),
-                    (MSG_LEFT, _) if !OPEN.load(Ordering::SeqCst) => self.show(true),
+                    (WM_HOTKEY, HOTKEY_ESCAPE) => self.send(Event::Back),
+                    (WM_HOTKEY, id) if id >= HOTKEY_RING => {
+                        if let Some(&key) = ring.get((id - HOTKEY_RING) as usize) {
+                            self.send(Event::Key(key));
+                        }
+                    }
+                    (WM_HOTKEY, HOTKEY_BACK) | (MSG_BACK, _) => {
+                        if let Some(keys) = self.back(msg.message == WM_HOTKEY) {
+                            ring = keys;
+                        }
+                    }
+                    (MSG_LEFT, keys) if !OPEN.load(Ordering::SeqCst) => ring = self.show(true, keys != 0),
                     (WM_HOTKEY, _) | (MSG_TRIGGER, _) => {
                         if OPEN.load(Ordering::SeqCst) {
                             self.send(Event::CloseRequested);
                         } else {
-                            self.show(false);
+                            ring = self.show(false, msg.message == WM_HOTKEY);
                         }
                     }
                     (MSG_HIDDEN, _) => {
                         let _ = UnregisterHotKey(None, HOTKEY_ESCAPE);
+                        for i in 0..std::mem::take(&mut ring).len() {
+                            let _ = UnregisterHotKey(None, HOTKEY_RING + i as i32);
+                        }
                     }
                     (WM_TIMER, _) => {
                         let wanted = Shortcuts::load();
@@ -225,16 +245,16 @@ impl Listener {
     }
 
     /// One ring back. Without the menu: open it at the ring used last, after
-    /// closing the window in use if it is one of ours.
-    unsafe fn back(&self) {
+    /// closing the window in use if it is one of ours. Returns the keys if it opened.
+    unsafe fn back(&self, keys: bool) -> Option<Vec<Nav>> {
         if OPEN.load(Ordering::SeqCst) {
             self.send(Event::Back);
-            return;
+            return None;
         }
         let window = match in_front() {
             Front::Ours(window) => window,
-            Front::Other => return self.show(true),
-            Front::Busy => return,
+            Front::Other => return Some(self.show(true, keys)),
+            Front::Busy => return None,
         };
         if is_dialog(window) {
             let _ = PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -249,27 +269,37 @@ impl Listener {
         std::thread::spawn(move || {
             for _ in 0..200 {
                 if !IsWindow(HWND(window as *mut _)).as_bool() {
-                    let _ = PostThreadMessageW(listener, MSG_LEFT, WPARAM(0), LPARAM(0));
+                    let _ = PostThreadMessageW(listener, MSG_LEFT, WPARAM(keys as usize), LPARAM(0));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
+        None
     }
 
-    /// Center the window on the cursor, kept inside the monitor's work area.
-    unsafe fn show(&self, last: bool) {
+    /// Center the window on the cursor, kept inside the monitor's work area. With `keys`
+    /// in the middle of the monitor being used. Returns what the ring's keys do.
+    unsafe fn show(&self, last: bool, keys: bool) -> Vec<Nav> {
         let hwnd = HWND(self.hwnd as *mut _);
-        let foreground = GetForegroundWindow().0 as isize;
+        let front = GetForegroundWindow();
+        let foreground = front.0 as isize;
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let monitor = if keys && !front.is_invalid() {
+            MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        };
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(monitor, &mut info);
         let (mut dpi, mut dpi_y) = (96, 96);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         let size = (self.size * dpi as f32 / 96.0).round() as i32;
         let area = info.rcWork;
+        if keys {
+            cursor = POINT { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
+        }
         let x = (cursor.x - size / 2).min(area.right - size).max(area.left);
         let y = (cursor.y - size / 2).min(area.bottom - size).max(area.top);
 
@@ -280,13 +310,23 @@ impl Listener {
         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, size, size, flags);
         let _ = RegisterHotKey(None, HOTKEY_ESCAPE, MOD_NOREPEAT, VK_ESCAPE.0 as u32);
-        self.send(Event::Opened(last));
+        // Only while it is open, and without taking the focus from the program in use.
+        let ring = nav::all(&Shortcuts::load().ring);
+        for (i, &(vk, shift, nav)) in ring.iter().enumerate() {
+            let mut mods = if shift { MOD_SHIFT } else { HOT_KEY_MODIFIERS(0) };
+            if !nav.repeats() {
+                mods = HOT_KEY_MODIFIERS(mods.0 | MOD_NOREPEAT.0);
+            }
+            let _ = RegisterHotKey(None, HOTKEY_RING + i as i32, mods, vk as u32);
+        }
+        self.send(Event::Opened { last, keys });
 
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Event::Selection(explorer_selection(foreground)));
             ctx.request_repaint();
         });
+        ring.into_iter().map(|k| k.2).collect()
     }
 }
 
@@ -438,6 +478,11 @@ pub struct Capture {
 }
 
 impl Capture {
+    #[cfg(test)]
+    pub fn plain(area: [i32; 4], [r, g, b]: [u8; 3]) -> Self {
+        Self { area, rgba: [r, g, b, 255].repeat((area[2] * area[3]) as usize) }
+    }
+
     pub fn size(&self) -> [usize; 2] {
         [self.area[2] as usize, self.area[3] as usize]
     }
@@ -504,12 +549,26 @@ pub fn capture_screens() -> Option<Capture> {
     }
 }
 
-/// Left, top, right, bottom of the monitor the mouse is on.
-pub fn monitor_at_cursor() -> Option<[i32; 4]> {
+/// The middle of the monitor with the window in use.
+pub fn middle() -> Option<[i32; 2]> {
     unsafe {
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor).ok()?;
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut r = Default::default();
+        GetWindowRect(GetForegroundWindow(), &mut r).ok()?;
+        let [l, t, r, b] = monitor_at([(r.left + r.right) / 2, (r.top + r.bottom) / 2])?;
+        Some([(l + r) / 2, (t + b) / 2])
+    }
+}
+
+pub fn cursor() -> Option<[i32; 2]> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok()?;
+    Some([p.x, p.y])
+}
+
+/// Left, top, right, bottom of the monitor at a place on the screen.
+pub fn monitor_at([x, y]: [i32; 2]) -> Option<[i32; 4]> {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let r = GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)?;
         Some([r.left, r.top, r.right, r.bottom])
@@ -611,6 +670,19 @@ unsafe fn selected_files(browser: &IShellBrowser) -> Option<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Takes the keys of the ring for an instant, so nothing else may be using them.
+    #[test]
+    #[ignore]
+    fn the_keys_of_the_ring_are_free() {
+        for (i, (vk, shift, nav)) in nav::all(&[None; 6]).into_iter().enumerate() {
+            let mods = if shift { MOD_SHIFT } else { HOT_KEY_MODIFIERS(0) };
+            unsafe {
+                RegisterHotKey(None, 500 + i as i32, mods, vk as u32).unwrap_or_else(|e| panic!("{nav:?}: {e}"));
+                UnregisterHotKey(None, 500 + i as i32).unwrap();
+            }
+        }
+    }
 
     /// Needs an Explorer window with a file selected:
     /// `explorer /select,FILE`, then set FARES_TEST_SELECTED=FILE.

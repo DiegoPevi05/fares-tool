@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Area, Color32, ColorImage, ComboBox, CursorIcon, DragValue, FontId, Id, Key,
-    Order, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    Modifiers, Order, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
     ViewportCommand,
 };
 use tool_image::{ImageConverter, ImageFormat};
@@ -19,7 +19,7 @@ use tool_video::{ffmpeg, unused_output, Format, Frame, Info, Player, VideoReader
 use crate::draw::{button, separator};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, DISC};
 use crate::theme::{self, circle_shadow, shadow, ERROR, INK, LINE, MUTED, SURFACE};
-use crate::window::{self, choose_output, pill, same_file, Job, Toast, BAR, MARGIN};
+use crate::window::{self, arrow, choose_output, cycle, pill, same_file, Job, Toast, BAR, MARGIN};
 use crate::VideoTool;
 
 /// Height of timeline, controls and button below the picture.
@@ -177,6 +177,8 @@ struct VideoEditor {
     toast: Toast,
     window_fitted: bool,
     ask_where: bool,
+    /// E was pressed: type the start.
+    type_start: bool,
 }
 
 impl VideoEditor {
@@ -207,6 +209,7 @@ impl VideoEditor {
             toast: Toast::default(),
             window_fitted: false,
             ask_where: false,
+            type_start: false,
         }
     }
 
@@ -216,7 +219,7 @@ impl VideoEditor {
                 Message::Opened(info) => {
                     self.info = Some(info);
                     self.end = info.duration;
-                    self.toast.say(ctx, true, "Space to play  ·  Right-click for tools  ·  Enter to save as");
+                    self.toast.say(ctx, true, "Space to play  ·  Right-click for tools  ·  F1 for keys");
                 }
                 Message::Sound(player) => self.player = Some(player),
                 Message::Frame(f, next) => {
@@ -458,7 +461,7 @@ impl VideoEditor {
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if window::escape(ctx, false) && self.menu.take().is_none() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -469,22 +472,9 @@ impl VideoEditor {
         if let (false, Some(i)) = (self.window_fitted, self.info) {
             self.window_fitted = window::fit(ctx, [i.width, i.height], PANEL);
         }
-        if !ctx.wants_keyboard_input() && self.menu.is_none() {
-            let pressed = |k| ctx.input(|i| i.key_pressed(k));
-            let second = ctx.input(|i| i.modifiers.shift);
-            if pressed(Key::Space) {
-                self.toggle_play();
-            }
-            for (key, forward) in [(Key::ArrowLeft, false), (Key::ArrowRight, true)] {
-                if pressed(key) && second {
-                    self.set(Grab::Playhead, self.at + if forward { 1.0 } else { -1.0 });
-                } else if pressed(key) {
-                    self.step(forward);
-                }
-            }
-            if pressed(Key::Enter) && self.ready() && self.can_save(ctx) {
-                self.pause();
-                self.ask_where = true;
+        if self.menu.is_none() {
+            for (key, m) in window::pressed(ctx) {
+                self.key(ctx, key, m);
             }
         }
         self.advance(ctx);
@@ -517,10 +507,105 @@ impl VideoEditor {
             self.controls(ctx);
         }
         self.toast.show(ctx, self.grab.is_some());
+        window::help(ctx, self.help());
 
         if self.info.is_some() && self.requested != Some(self.at) {
             self.requested = Some(self.at);
             self.source.request(self.at);
+        }
+    }
+
+    fn help(&self) -> &'static [(&'static str, &'static str)] {
+        match self.tool {
+            VideoTool::Cut => &[
+                ("Space", "Play or pause"),
+                ("Left, Right", "One frame (Shift: a second)"),
+                ("Up, Down", "Five seconds"),
+                ("Home, End", "Beginning, end"),
+                ("I  O", "Start and end of the part, here"),
+                ("Shift + I  O", "Back to the whole video"),
+                ("E", "Type the times"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+                ("Backspace", "Cancel saving"),
+            ],
+            VideoTool::Convert => &[
+                ("F", "Next format (Shift: previous)"),
+                ("Space", "Play or pause"),
+                ("Left, Right", "One frame (Shift: a second)"),
+                ("Up, Down", "Five seconds"),
+                ("I  O", "Start and end of the part, here"),
+                ("Shift + I  O", "Back to the whole video"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+                ("Backspace", "Cancel saving"),
+            ],
+            VideoTool::Frame => &[
+                ("Left, Right", "One frame (Shift: a second)"),
+                ("Up, Down", "Five seconds"),
+                ("Home, End", "Beginning, end"),
+                ("Space", "Play or pause"),
+                ("F", "Next format"),
+                ("T", "Other tools"),
+                ("Ctrl + S", "Save next to the original"),
+                ("Enter", "Save as, and close"),
+            ],
+        }
+    }
+
+    fn key(&mut self, ctx: &egui::Context, key: Key, m: Modifiers) {
+        let Some(info) = self.info else { return };
+        match key {
+            Key::Space => self.toggle_play(),
+            Key::ArrowLeft | Key::ArrowRight if !m.shift => self.step(key == Key::ArrowRight),
+            Key::Home => self.set(Grab::Playhead, 0.0),
+            // The last frame, not after it
+            Key::End => self.set(Grab::Playhead, info.duration - 0.5 / info.fps),
+            Key::I if self.trims() => {
+                let shown = self.shown.as_ref().map_or(self.at, |s| s.time);
+                self.set(Grab::Start, if m.shift { 0.0 } else { shown });
+            }
+            Key::O if self.trims() => {
+                // The frame shown is the last one kept.
+                let after = self.shown.as_ref().map_or(self.at, |s| s.next.unwrap_or(info.duration));
+                self.set(Grab::End, if m.shift { info.duration } else { after });
+            }
+            Key::F if self.job.is_none() => match self.tool {
+                VideoTool::Convert => self.target = cycle(&Format::ALL, self.target, m.shift),
+                VideoTool::Frame => self.format = cycle(&FORMATS, self.format, m.shift),
+                VideoTool::Cut => {}
+            },
+            Key::E if self.tool == VideoTool::Cut => self.type_start = true,
+            Key::T => {
+                self.pause();
+                self.menu_pos = None;
+                self.menu = Some(RadialMenu::in_window(Ring::Video, ctx.input(|i| i.time), true));
+            }
+            Key::Backspace => {
+                if let Some(j) = &self.job {
+                    j.cancel();
+                }
+            }
+            Key::S if m.command => {
+                if self.ready() && self.can_save(ctx) {
+                    let out = self.suggested_output();
+                    self.save(ctx, out, false);
+                }
+            }
+            Key::Enter => {
+                if self.ready() && self.can_save(ctx) {
+                    self.pause();
+                    self.ask_where = true;
+                }
+            }
+            _ => {
+                if let Some([x, y]) = arrow(key) {
+                    // Up is forwards.
+                    self.set(Grab::Playhead, self.at + x as f64 - 5.0 * y as f64);
+                }
+            }
         }
     }
 
@@ -546,14 +631,14 @@ impl VideoEditor {
         if self.menu.is_some() {
             return;
         }
-        let resp = ui.interact(area, Id::new("video"), Sense::click());
+        let resp = ui.interact(area, Id::new("video"), window::CLICK);
         if resp.clicked() {
             self.toggle_play();
         }
         if resp.secondary_clicked() {
             self.pause();
             self.menu_pos = resp.interact_pointer_pos();
-            self.menu = Some(RadialMenu::new(Ring::Video, ui.input(|i| i.time)));
+            self.menu = Some(RadialMenu::in_window(Ring::Video, ui.input(|i| i.time), false));
         }
     }
 
@@ -574,7 +659,7 @@ impl VideoEditor {
         let cut = self.trims();
 
         if self.menu.is_none() {
-            let resp = ui.interact(area.expand2(vec2(12.0, 0.0)), Id::new("timeline"), Sense::click_and_drag());
+            let resp = ui.interact(area.expand2(vec2(12.0, 0.0)), Id::new("timeline"), window::CLICK_AND_DRAG);
             let (start, end) = (x(self.start), x(self.end));
             let grab_at = |p: Pos2| {
                 let (a, b) = ((p.x - start).abs(), (p.x - end).abs());
@@ -629,6 +714,7 @@ impl VideoEditor {
         let Some(info) = self.info else { return };
         let mut save = false;
         Area::new(Id::new("save"))
+            .sense(window::CLICK)
             .order(Order::Middle)
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -MARGIN - 14.0))
             .show(ctx, |ui| {
@@ -687,7 +773,8 @@ impl VideoEditor {
                         .range(0.0..=info.duration)
                         .custom_formatter(|v, _| time_text(v))
                         .custom_parser(parse_time);
-                    if ui.add(field).changed() && v != value {
+                    let type_now = what == Grab::Start && std::mem::take(&mut self.type_start);
+                    if window::number(ui, field, type_now).changed() && v != value {
                         self.set(what, v);
                     }
                 }
@@ -860,13 +947,16 @@ mod tests {
         }
 
         fn key(&mut self, key: Key) {
-            let event = |pressed| Event::Key {
-                key,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            };
+            self.key_with(key, Modifiers::NONE);
+        }
+
+        /// Ctrl + `key`
+        fn command(&mut self, key: Key) {
+            self.key_with(key, Modifiers::CTRL | Modifiers::COMMAND);
+        }
+
+        fn key_with(&mut self, key: Key, modifiers: Modifiers) {
+            let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
             self.send(vec![event(true), event(false)]);
         }
 
@@ -995,6 +1085,41 @@ mod tests {
         assert_eq!(d.frames("mine.mkv"), (start, FRAMES - 1));
         assert!(d.closed);
         assert_eq!(d.files(), ["mine.mkv", "v.mp4", "v_converted.mp4"]);
+    }
+
+    #[test]
+    fn cut_with_the_keyboard_only() {
+        let mut d = Driver::new("cutkeys", VideoTool::Cut);
+        let shown = |d: &mut Driver| (d.ed().shown.as_ref().unwrap().time * FPS as f64).round() as usize;
+        for _ in 0..3 {
+            d.key(Key::ArrowRight);
+            d.idle();
+        }
+        assert_eq!(shown(&mut d), 3);
+        d.key(Key::I);
+        d.idle();
+        d.key(Key::End);
+        d.idle();
+        assert_eq!(shown(&mut d), FRAMES - 1);
+        for _ in 0..2 {
+            d.key(Key::ArrowLeft);
+            d.idle();
+        }
+        d.key(Key::O);
+        d.idle();
+        assert_eq!(shown(&mut d), FRAMES - 3, "the frame shown is kept");
+        d.key(Key::T);
+        d.key(Key::Escape);
+        assert!(!d.closed);
+        d.command(Key::S);
+        assert!(d.ed().job.is_some());
+        d.until("the cut", |e| e.job.is_none());
+        assert_eq!(d.frames("v_cut.mp4"), (3, FRAMES - 3));
+        // The ring: 2 is Frame, 3 is Convert.
+        d.key(Key::T);
+        d.key(Key::Num2);
+        d.key(Key::F);
+        assert!(d.ed().tool == VideoTool::Frame && d.ed().format == ImageFormat::Jpeg);
     }
 
     #[test]
