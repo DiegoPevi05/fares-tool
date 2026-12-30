@@ -6,29 +6,23 @@ use crate::nav::{is_fixed, OwnKeys, OWN};
 #[cfg(windows)]
 use crate::platform;
 use crate::shortcut::{key_name, virtual_key, Button, Shortcut, Shortcuts};
-use crate::theme::{self, ERROR, INK, MUTED, SURFACE};
+use crate::theme::{self, ERROR, INK, MUTED};
 use crate::window;
 
 const TITLE: &str = "Fares - Shortcut";
-const SIZE: [f32; 2] = [460.0, if cfg!(windows) { 640.0 } else { 300.0 }];
+const SIZE: [f32; 2] = [460.0, if cfg!(windows) { 660.0 } else { 320.0 }];
 /// Title while waiting for a shortcut. Tells the launcher to leave the buttons to this window.
 pub const RECORDING: &str = "Fares - Recording";
 
 /// `taken`: the key to open (false) or go back (true) belongs to another program.
 pub fn run(taken: Option<bool>) -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_icon(crate::window::icon())
-            .with_inner_size(SIZE)
-            .with_resizable(false),
-        centered: true,
-        ..Default::default()
-    };
+    let mut options = window::options();
+    options.viewport = options.viewport.with_title(TITLE).with_min_inner_size(SIZE).with_inner_size(SIZE).with_resizable(false);
     eframe::run_native(
         "Fares - Shortcut",
         options,
         Box::new(move |cc| {
+            window::soften(cc);
             cc.egui_ctx.set_theme(egui::Theme::Light);
             cc.egui_ctx.set_visuals(theme::visuals());
             let current = Shortcuts::load();
@@ -224,11 +218,16 @@ impl Settings {
             }
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(SURFACE).inner_margin(24.0))
+            .frame(window::surface(ctx))
             .show(ctx, |ui| {
-                self.content(ui);
+                let whole = ui.max_rect();
+                let mut inside = whole.shrink(24.0);
+                inside.min.y = whole.min.y + window::BAR + 12.0;
+                let used = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inside), |ui| self.content(ui)).response.rect.max.to_vec2();
+                let _ = used;
                 #[cfg(test)]
-                ctx.data_mut(|d| d.insert_temp("used".into(), ui.min_rect().max.to_vec2()));
+                ctx.data_mut(|d| d.insert_temp("used".into(), used));
+                window::chrome_fixed(ui, whole);
             });
         window::help(ctx, &[("Enter", "Press a button")]);
         if self.recording != before {
@@ -269,6 +268,10 @@ impl Settings {
 }
 
 impl eframe::App for Settings {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        window::clear_color()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame(ctx);
     }

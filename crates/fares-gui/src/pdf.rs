@@ -35,7 +35,10 @@ pub fn run(files: Vec<PathBuf>, tool: PdfTool) -> eframe::Result<()> {
     eframe::run_native(
         "Fares",
         window::options(),
-        Box::new(move |cc| Ok(Box::new(PdfEditor::new(&cc.egui_ctx, files, tool)))),
+        Box::new(move |cc| {
+            window::soften(cc);
+            Ok(Box::new(PdfEditor::new(&cc.egui_ctx, files, tool)))
+        }),
     )
 }
 
@@ -536,7 +539,7 @@ impl PdfEditor {
 
         let mut wishes = vec![];
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(SURFACE))
+            .frame(window::surface(ctx))
             .show(ctx, |ui| {
                 let whole = ui.max_rect();
                 let mut canvas = whole;
@@ -568,7 +571,7 @@ impl PdfEditor {
                     }
                 }
                 if let Some(menu) = &mut self.menu {
-                    ui.painter().rect_filled(canvas, 0.0, Color32::from_white_alpha(170));
+                    ui.painter().rect_filled(canvas, window::corners(ctx, false, true), Color32::from_white_alpha(170));
                     let center = canvas.shrink(DISC).clamp(self.menu_pos.unwrap_or(canvas.center()));
                     match menu.show(ui, center) {
                         Outcome::Chosen(Action::Pdf(tool)) => {
@@ -1024,6 +1027,10 @@ impl PdfEditor {
 const LOCKED: &str = "This PDF is protected against changes. Only To images works with it.";
 
 impl eframe::App for PdfEditor {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        window::clear_color()
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.frame(ctx);
         if std::mem::take(&mut self.ask_where) {

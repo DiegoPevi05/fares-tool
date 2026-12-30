@@ -33,10 +33,59 @@ pub fn options() -> eframe::NativeOptions {
             .with_icon(icon())
             .with_inner_size([920.0, 680.0])
             .with_min_inner_size(MIN_SIZE)
-            .with_decorations(false),
+            .with_decorations(false)
+            // Seen through the round corners, where the system does not cut them
+            .with_transparent(cfg!(not(windows))),
         centered: true,
         ..Default::default()
     }
+}
+
+/// Round corners of the windows, like the ones Windows 11 gives.
+const CORNER: f32 = if cfg!(windows) { 8.0 } else { 12.0 };
+
+fn soft_id() -> Id {
+    Id::new("the system draws the border")
+}
+
+/// Ask the system for round corners and a shadow. To be called once per window.
+pub fn soften(cc: &eframe::CreationContext) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
+            let done = crate::platform::soften(h.hwnd.get(), LINE);
+            cc.egui_ctx.data_mut(|d| d.insert_temp(soft_id(), done));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cc;
+}
+
+fn maximized(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().maximized.unwrap_or(false))
+}
+
+/// Of the corners drawn here: none where the system cuts them, or with the window maximized.
+fn corner(ctx: &egui::Context) -> f32 {
+    if cfg!(windows) || maximized(ctx) { 0.0 } else { CORNER }
+}
+
+/// The white behind everything in a window.
+pub fn surface(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::none().fill(SURFACE).rounding(corner(ctx))
+}
+
+/// For a part that reaches the left corners of the window, or the two at the bottom.
+pub fn corners(ctx: &egui::Context, left: bool, bottom: bool) -> egui::Rounding {
+    let c = corner(ctx);
+    let on = |round: bool| if round { c } else { 0.0 };
+    egui::Rounding { nw: on(left), sw: on(left || bottom), ne: 0.0, se: on(bottom) }
+}
+
+/// What is there before drawing.
+pub fn clear_color() -> [f32; 4] {
+    if cfg!(windows) { [1.0; 4] } else { [0.0; 4] }
 }
 
 /// Make the window hug a picture of `size` pixels, centered on the monitor.
@@ -285,13 +334,22 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Minimize, maximize, close; drag the top strip to move, the borders to resize.
 pub fn chrome(ui: &mut Ui, window: Rect) {
+    draw_chrome(ui, window, true);
+}
+
+/// For windows that keep their size: only close and minimize.
+pub fn chrome_fixed(ui: &mut Ui, window: Rect) {
+    draw_chrome(ui, window, false);
+}
+
+fn draw_chrome(ui: &mut Ui, window: Rect, resizable: bool) {
     let ctx = ui.ctx().clone();
-    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let maximized = maximized(&ctx);
     let toggle = ViewportCommand::Maximized(!maximized);
 
     let bar = Rect::from_min_size(window.min, vec2(window.width(), BAR));
     let strip = ui.interact(bar, Id::new("bar"), CLICK_AND_DRAG);
-    let edge = if maximized { None } else { window_edge(&ctx, window) };
+    let edge = if maximized || !resizable { None } else { window_edge(&ctx, window) };
     if let Some(direction) = edge {
         ctx.set_cursor_icon(match direction {
             ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
@@ -302,28 +360,31 @@ pub fn chrome(ui: &mut Ui, window: Rect) {
         if ctx.input(|i| i.pointer.primary_pressed()) {
             ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
         }
-    } else if strip.double_clicked() {
+    } else if resizable && strip.double_clicked() {
         ctx.send_viewport_cmd(toggle.clone());
     } else if strip.drag_started_by(egui::PointerButton::Primary) {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
     // Without it a white window has no visible border on a white background.
-    ui.painter().rect_stroke(window.shrink(0.5), 0.0, Stroke::new(1.0_f32, LINE));
+    if !maximized && !ctx.data(|d| d.get_temp::<bool>(soft_id())).unwrap_or(false) {
+        ui.painter().rect_stroke(window.shrink(0.5), corner(&ctx), Stroke::new(1.0_f32, LINE));
+    }
 
     let commands = [ViewportCommand::Close, toggle, ViewportCommand::Minimized(true)];
-    for (i, command) in commands.into_iter().enumerate() {
-        let size = vec2(44.0, BAR);
-        let min = pos2(bar.right() - size.x * (i + 1) as f32, bar.top());
+    let shown = commands.into_iter().enumerate().filter(|(i, _)| resizable || *i != 1);
+    for (place, (i, command)) in shown.enumerate() {
+        let size = vec2(40.0, BAR);
+        let min = pos2(bar.right() - 2.0 - size.x * (place + 1) as f32, bar.top());
         let rect = Rect::from_min_size(min, size);
         let resp = ui.interact(rect, Id::new(("window button", i)), CLICK);
         if resp.hovered() {
             let fill = if i == 0 { Color32::from_rgb(196, 43, 28) } else { Color32::from_black_alpha(18) };
-            ui.painter().rect_filled(rect, 0.0, fill);
+            ui.painter().rect_filled(rect.shrink2(vec2(2.0, 4.0)).translate(vec2(0.0, 1.0)), CORNER - 2.0, fill);
         }
         let ink = if i == 0 && resp.hovered() { SURFACE } else { INK };
         let line = Stroke::new(1.2_f32, ink);
-        let icon = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
+        let icon = Rect::from_center_size(rect.center() + vec2(0.0, 1.0), Vec2::splat(10.0));
         match i {
             0 => {
                 ui.painter().line_segment([icon.left_top(), icon.right_bottom()], line);

@@ -12,7 +12,9 @@ use windows::core::{w, Interface, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
@@ -79,6 +81,18 @@ pub enum Event {
     Selection(Vec<PathBuf>),
     /// Another program already owns the shortcut, the one to go back if true.
     ShortcutTaken(bool),
+}
+
+/// Round corners, a shadow and a thin border of this color, all by the system. False
+/// before Windows 11, which has none of them for windows like ours.
+pub fn soften(hwnd: isize, border: egui::Color32) -> bool {
+    let hwnd = HWND(hwnd as *mut _);
+    let color = u32::from_le_bytes([border.r(), border.g(), border.b(), 0]);
+    unsafe {
+        let round = &DWMWCP_ROUND as *const _ as *const _;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, round, 4).is_ok()
+            && DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color as *const _ as *const _, 4).is_ok()
+    }
 }
 
 /// Owned by the launcher UI; talks to the listener thread.

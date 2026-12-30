@@ -40,6 +40,7 @@ pub fn run(file: Option<PathBuf>, tool: Option<Tool>, temp: bool) -> eframe::Res
         "Fares",
         window::options(),
         Box::new(move |cc| {
+            window::soften(cc);
             let temp = file.clone().filter(|_| temp);
             let mut editor = Editor::new(&cc.egui_ctx, file, tool);
             editor.temp = temp;
@@ -316,6 +317,10 @@ impl Editor {
 }
 
 impl eframe::App for Editor {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        window::clear_color()
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.frame(ctx);
         if std::mem::take(&mut self.ask_where) {
@@ -366,14 +371,14 @@ impl Editor {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(SURFACE))
+            .frame(window::surface(ctx))
             .show(ctx, |ui| {
                 let whole = ui.max_rect();
                 let mut canvas = whole;
                 canvas.min.y += BAR;
                 self.canvas(ui, canvas);
                 if let Some(menu) = &mut self.menu {
-                    ui.painter().rect_filled(canvas, 0.0, Color32::from_white_alpha(170));
+                    ui.painter().rect_filled(canvas, window::corners(ctx, false, true), Color32::from_white_alpha(170));
                     // MIN_SIZE guarantees the ring fits.
                     let center = canvas.shrink(DISC).clamp(self.menu_pos.unwrap_or(canvas.center()));
                     match menu.show(ui, center) {

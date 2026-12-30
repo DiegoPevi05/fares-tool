@@ -30,6 +30,7 @@ pub fn run() -> eframe::Result<()> {
         "Fares Ports",
         options,
         Box::new(|cc| {
+            window::soften(cc);
             let sides: [Look; 2] = [Arc::new(|| Ok(ports::windows())), Arc::new(ports::wsl)];
             Ok(Box::new(Ports::new(&cc.egui_ctx, sides, Arc::new(ports::stop))))
         }),
@@ -152,7 +153,7 @@ impl Ports {
         ctx.request_repaint_after(Duration::from_secs_f64(EVERY));
         self.keys(ctx);
 
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(window::surface(ctx)).show(ctx, |ui| {
             let whole = ui.max_rect();
             let top = Rect::from_min_size(whole.min + vec2(0.0, BAR), vec2(whole.width(), SEARCH));
             window::search(ui, top, &mut self.search, "Port or program");
@@ -321,6 +322,10 @@ fn stop_place(row: Rect) -> Rect {
 }
 
 impl eframe::App for Ports {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        window::clear_color()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame(ctx);
     }

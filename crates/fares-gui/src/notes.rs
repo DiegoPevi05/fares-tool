@@ -37,6 +37,7 @@ pub fn run() -> eframe::Result<()> {
         "Fares Notes",
         options,
         Box::new(|cc| {
+            window::soften(cc);
             let folder = documents().ok_or("the folder for documents is unknown")?.join("Fares Notes");
             Ok(Box::new(Notes::new(&cc.egui_ctx, Store::new(folder))))
         }),
@@ -520,13 +521,13 @@ impl Notes {
         }
         self.keys(ctx);
 
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(window::surface(ctx)).show(ctx, |ui| {
             let whole = ui.max_rect();
             let mut side = whole;
             side.max.x = side.min.x + SIDE;
             let mut main = whole;
             main.min.x = side.max.x;
-            ui.painter().rect_filled(side, 0.0, Color32::from_gray(249));
+            ui.painter().rect_filled(side, window::corners(ctx, true, false), Color32::from_gray(249));
             ui.painter().vline(side.max.x, whole.y_range(), Stroke::new(1.0_f32, LINE));
             let todo = self.side(ui, side);
             let head = Rect::from_min_size(main.min + vec2(0.0, BAR), vec2(main.width(), HEAD));
@@ -850,6 +851,10 @@ fn job(text: &str, width: f32) -> LayoutJob {
 }
 
 impl eframe::App for Notes {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        window::clear_color()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame(ctx);
     }

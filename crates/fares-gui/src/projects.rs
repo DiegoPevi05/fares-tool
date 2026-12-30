@@ -35,6 +35,7 @@ pub fn run() -> eframe::Result<()> {
         "Fares Projects",
         options,
         Box::new(|cc| {
+            window::soften(cc);
             let list = List::of_user().ok_or("the folder for data is unknown")?;
             let mut p = Projects::new(&cc.egui_ctx, list);
             p.refresh(&cc.egui_ctx);
@@ -131,7 +132,7 @@ impl Projects {
             self.current = shown.first().map(|k| k.project.clone());
         }
         let mut add = self.keys(ctx, &shown);
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(window::surface(ctx)).show(ctx, |ui| {
             let whole = ui.max_rect();
             let top = Rect::from_min_size(whole.min + vec2(0.0, BAR), vec2(whole.width(), SEARCH));
             window::search(ui, top, &mut self.search, "Search a project");
@@ -307,6 +308,10 @@ pub fn side(place: &Place) -> String {
 }
 
 impl eframe::App for Projects {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        window::clear_color()
+    }
+
     fn update(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
         if self.frame(ctx) {
             let folder = rfd::FileDialog::new().set_parent(&*window).set_title("Folder of the project").pick_folder();

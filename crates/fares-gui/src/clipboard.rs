@@ -83,7 +83,10 @@ pub fn run() -> eframe::Result<()> {
     eframe::run_native(
         "Fares Clipboard",
         options,
-        Box::new(|cc| Ok(Box::new(History::new(&cc.egui_ctx, Store::of_user().map_err(|e| e.to_string())?)))),
+        Box::new(|cc| {
+            window::soften(cc);
+            Ok(Box::new(History::new(&cc.egui_ctx, Store::of_user().map_err(|e| e.to_string())?)))
+        }),
     )
 }
 
@@ -194,7 +197,7 @@ impl History {
         ctx.request_repaint_after(Duration::from_millis(750));
 
         let mut todo = self.keys(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(window::surface(ctx)).show(ctx, |ui| {
             let whole = ui.max_rect();
             let mut area = whole;
             area.min.y += BAR;
@@ -365,6 +368,10 @@ impl History {
 }
 
 impl eframe::App for History {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        window::clear_color()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame(ctx);
     }

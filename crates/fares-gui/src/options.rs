@@ -64,6 +64,7 @@ pub fn run() -> eframe::Result<()> {
         "Fares Options",
         options,
         Box::new(|cc| {
+            window::soften(cc);
             let file = Shown::file().ok_or("the settings folder is unknown")?;
             Ok(Box::new(Options::new(&cc.egui_ctx, file)))
         }),
@@ -115,7 +116,7 @@ impl Options {
                 }
             }
         }
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(window::surface(ctx)).show(ctx, |ui| {
             let whole = ui.max_rect();
             let p = ui.painter().clone();
             let top = whole.min + vec2(MARGIN + 4.0, BAR + 14.0);
@@ -144,13 +145,17 @@ impl Options {
                 None => ("Used the next time the ring opens  ·  F1 for keys", MUTED),
             };
             p.text(whole.center_bottom() - vec2(0.0, 26.0), Align2::CENTER_CENTER, text, FontId::proportional(12.5), color);
-            window::chrome(ui, whole);
+            window::chrome_fixed(ui, whole);
         });
         window::help(ctx, &[("Up, Down", "Choose"), ("Space", "Show or hide"), ("1 to 6", "Show or hide that one")]);
     }
 }
 
 impl eframe::App for Options {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        window::clear_color()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame(ctx);
     }
