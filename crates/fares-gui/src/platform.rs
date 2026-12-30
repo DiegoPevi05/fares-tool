@@ -37,7 +37,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Screenshots, IFolderView2, IShellBrowser, IShellWindows, SHGetKnownFolderPath,
+    FOLDERID_Documents, FOLDERID_Screenshots, IFolderView2, IShellBrowser, IShellWindows, SHGetKnownFolderPath,
     SID_STopLevelBrowser, ShellWindows, KF_FLAG_CREATE,
     SIGDN_FILESYSPATH, SWC_DESKTOP, SWFO_NEEDDISPATCH,
 };
@@ -577,8 +577,16 @@ pub fn monitor_at([x, y]: [i32; 2]) -> Option<[i32; 4]> {
 
 /// The user's Pictures\\Screenshots folder, where Windows puts its own.
 pub fn screenshots_dir() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Screenshots)
+}
+
+pub fn documents_dir() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Documents)
+}
+
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     unsafe {
-        let path = SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_CREATE, None).ok()?;
+        let path = SHGetKnownFolderPath(id, KF_FLAG_CREATE, None).ok()?;
         let text = path.to_string().ok();
         CoTaskMemFree(Some(path.0 as *const _));
         text.map(PathBuf::from)

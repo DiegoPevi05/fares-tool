@@ -11,6 +11,6 @@ Ctrl+Alt+F opens the ring in the middle of the screen (set up by itself on GNOME
   Esc, Backspace   back one ring, and close the first one
   F1               keys of any window
 
-Works: images (crop, resize, convert, draw), projects, ports, generate.
+Works: images (crop, resize, convert, draw), projects, ports, generate, notes.
 Not on Linux yet: video, PDF, clipboard history, screenshots and colors ("soon").
 ./uninstall.sh removes it.

@@ -1,0 +1,4 @@
+[package]
+name = "tool-notes"
+version.workspace = true
+edition.workspace = true

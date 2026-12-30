@@ -16,6 +16,7 @@ use tool_code::projects::{List, Project};
 use tool_code::{generate, Place};
 
 use crate::clipboard::{self, Clip, Preview};
+use crate::options::Shown;
 use crate::platform::{self, Event, Overlay};
 use crate::radial::{Action, Outcome, RadialMenu, Ring, Value, DISC, RECENT};
 use crate::{projects, PdfTool};
@@ -171,6 +172,8 @@ impl Launcher {
                     Value::Date => tool_clipboard::write(&Content::Text(generate::date())),
                 });
             }
+            Action::Notes => spawn(&["--notes".as_ref()]),
+            Action::Options => spawn(&["--options".as_ref()]),
             Action::Shortcut => spawn(&["--settings".as_ref()]),
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
@@ -262,6 +265,7 @@ impl eframe::App for Launcher {
                         None => Ring::Main,
                     };
                     let mut menu = RadialMenu::new(root, now);
+                    menu.shown = Shown::load();
                     menu.clips = self.clips.iter().map(|c| c.1.clone()).collect();
                     if keys {
                         menu.use_keys();

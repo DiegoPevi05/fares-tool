@@ -37,6 +37,8 @@ mod projects;
 #[cfg(windows)]
 mod platform;
 mod nav;
+mod notes;
+mod options;
 mod radial;
 #[cfg(windows)]
 mod screenshot;
@@ -134,6 +136,12 @@ fn main() -> eframe::Result<()> {
     }
     if first == Some("--ports") {
         return ports::run();
+    }
+    if first == Some("--notes") {
+        return notes::run();
+    }
+    if first == Some("--options") {
+        return options::run();
     }
 
     #[cfg(windows)]

@@ -50,6 +50,7 @@ pub fn run() -> eframe::Result<()> {
         Box::new(move |cc| {
             let mut menu = RadialMenu::new(Ring::Main, 0.0);
             menu.keys = Shortcuts::load().ring;
+            menu.shown = crate::options::Shown::load();
             menu.use_keys();
             let ctx = cc.egui_ctx.clone();
             // It ends by itself soon after the ring, and is then up to date for the next time.
@@ -100,6 +101,8 @@ impl Menu {
             Action::Tool(tool) => spawn(&["--tool", tool.id()]),
             Action::Projects => spawn(&["--projects"]),
             Action::Ports => spawn(&["--ports"]),
+            Action::Notes => spawn(&["--notes"]),
+            Action::Options => spawn(&["--options"]),
             Action::Shortcut => spawn(&["--settings"]),
             Action::Project(n, app) => {
                 let (Some(project), Some(list)) = (self.projects.get(n), List::of_user()) else { return };

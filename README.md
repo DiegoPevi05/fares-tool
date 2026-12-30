@@ -8,6 +8,7 @@ Suite of small tools with a shared core, CLI, and radial "Sunflower" GUI.
 - `crates/tool-image` – image converter, resizer, and cropper (`ImageConverter`), pure logic
 - `crates/tool-video` – reads single frames and cuts videos with the decoders built into Windows, or FFmpeg if it is installed
 - `crates/tool-clipboard` – clipboard history
+- `crates/tool-notes` – notes: calculating, drawing with characters, and the files
 - `crates/tool-code` – projects, ports in use, and generated values, in Windows and WSL, or in Linux
 - `crates/tool-pdf` – writes new PDFs from chosen pages of PDFs and images; pages are drawn with the PDF reader of Windows
 - `crates/fares-cli`  – CLI binary `fares` (one subcommand per tool)
@@ -23,7 +24,7 @@ To build it, install NSIS (`winget install NSIS.NSIS`) and run `scripts/build-in
 
 Unpack `fares-<version>-linux.zip` and run `./install.sh` in it. It builds Fares with [Rust](https://rustup.rs) for your user, without administrator rights, and says so if something is missing. On GNOME it also sets **Ctrl+Alt+F**; on other desktops, add a shortcut for `~/.local/bin/fares-gui` in the keyboard settings. `./uninstall.sh` removes it.
 
-Works there: the ring, images, projects, ports and generated values. Not yet: video, PDF, clipboard history, screenshots and colors, which are shown as "soon". Nothing stays in the background; the shortcut starts the ring each time.
+Works there: the ring, images, projects, ports, generated values and notes. Not yet: video, PDF, clipboard history, screenshots and colors, which are shown as "soon". Nothing stays in the background; the shortcut starts the ring each time.
 
 `python scripts/build-linux-zip.py` makes the zip. The result is in `dist`.
 
@@ -51,6 +52,8 @@ The menu opens once, then Fares waits in the background:
 - **Code > Generate** copies a new UUID, a password, the Unix time or the date (ISO 8601, UTC).
 - **Settings** is the center of the main menu.
 - **Back** (the mouse button Mouse4 unless changed) returns to the previous ring. With the menu closed, in any program, it opens the ring used last; a Fares window in use is closed first. The button no longer goes back in browsers, unless you remove or change it.
+- **Notes** keeps text in `Documents\Fares Notes`, one `.txt` file each, saved while you type.
+- **Settings > Options** chooses which options the first ring shows.
 - **Settings > Shortcut** sets a key combination and a mouse button (middle or side buttons) for opening the menu, and others for going back. They are saved in `%APPDATA%\fares\shortcut.txt`.
 - **Settings > Quit** stops Fares.
 
@@ -128,6 +131,31 @@ To add menu options, edit `items` in `crates/fares-gui/src/radial.rs`.
 
 `scripts/install-windows-context-menu.ps1` adds **Fares Tools (Sunflower)** to image files, using the release build.
 (`scripts/install-windows.sh` is the older variant that runs the Linux build through WSL.)
+
+## Notes
+
+The list is on the left, and the search looks in the text too. A note is named after its first line, or as you like (F2).
+
+**Calculating:** a line with a sum shows its result, from top to bottom:
+
+```text
+hotel = 80 * 3 → 240
+food: 25 * 3 → 75
+total → 315
+total + 18% → 371.7
+```
+
+`total` and `average` use the lines above, up to an empty one, and `ans` is the last result. There are also `20% of 50`, `^`, `sqrt round floor ceil abs min max sin cos tan ln log`, `pi` and `e`. `#` starts a comment. Dates and phone numbers are left alone; with `=` at the end a line is always calculated.
+
+**Drawing (Ctrl+D):** drag boxes and arrows with the mouse, or use the arrow keys and Space. They are characters, so any program shows them, best with a font like Consolas:
+
+```text
+┌─────────┐         ┌────────┐
+│  Login  ├────────►│  Home  │
+└─────────┘         └────────┘
+```
+
+In the file, a result follows its line after `→`. Fares calculates it again when it opens the note. If another program changed a note in the meantime, both versions are kept. Deleted notes go to the folder `Deleted` inside.
 
 ## Run the CLI
 

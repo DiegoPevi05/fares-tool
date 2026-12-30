@@ -13,6 +13,7 @@ use tool_code::projects::App;
 
 use crate::clip::{lines, paint_small, Clip};
 use crate::nav::{self, Nav, OwnKeys};
+use crate::options::Shown;
 use crate::theme::{circle_shadow, SURFACE};
 use crate::{PdfTool, Tool, VideoTool};
 
@@ -87,6 +88,9 @@ pub enum Action {
     Projects,
     Ports,
     Generate(Value),
+    Notes,
+    /// Choose the options of the first ring
+    Options,
     Shortcut,
     Quit,
 }
@@ -106,7 +110,7 @@ enum Icon {
     Image,
     Video,
     Pdf,
-    Docs,
+    Notes,
     Crop,
     Resize,
     Convert,
@@ -134,6 +138,7 @@ enum Icon {
     Clock,
     Calendar,
     Keyboard,
+    Switches,
     Power,
 }
 
@@ -162,7 +167,7 @@ fn items(ring: Ring) -> &'static [Item] {
                     item(Icon::Pdf, "PDF", windows(Kind::Open(Ring::Pdf))),
                     item(Icon::Clipboard, "Clipboard", windows(Kind::Open(Ring::Clipboard))),
                     item(Icon::Code, "Code", Kind::Open(Ring::Code)),
-                    item(Icon::Docs, "Docs", Kind::Soon),
+                    item(Icon::Notes, "Notes", Kind::Run(Action::Notes)),
                 ]
             }
         }
@@ -259,6 +264,7 @@ fn items(ring: Ring) -> &'static [Item] {
             const {
                 &[
                     item(Icon::Keyboard, "Shortcut", Kind::Run(Action::Shortcut)),
+                    item(Icon::Switches, "Options", Kind::Run(Action::Options)),
                     item(Icon::Power, "Quit", Kind::Run(Action::Quit)),
                 ]
             }
@@ -275,13 +281,19 @@ fn parent(ring: Ring) -> Option<Ring> {
     }
 }
 
-/// Middle of slice `i`. The first one points up, the rest follow clockwise.
-fn angle(ring: Ring, i: usize) -> f32 {
-    -FRAC_PI_2 + slice_width(ring) * i as f32
+/// The items without those the user has hidden, which are only some of the first ring.
+fn visible(ring: Ring, shown: Shown) -> Vec<&'static Item> {
+    let hidden = |i: usize| ring == Ring::Main && !shown.0[i];
+    items(ring).iter().enumerate().filter(|(i, _)| !hidden(*i)).map(|(_, item)| item).collect()
 }
 
-fn slice_width(ring: Ring) -> f32 {
-    TAU / items(ring).len() as f32
+/// Middle of slice `i` of `n`. The first one points up, the rest follow clockwise.
+fn angle(n: usize, i: usize) -> f32 {
+    -FRAC_PI_2 + slice_width(n) * i as f32
+}
+
+fn slice_width(n: usize) -> f32 {
+    TAU / n as f32
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +332,7 @@ pub struct RadialMenu {
     pointer: Option<Vec2>,
     opened_at: f64,
     pub keys: OwnKeys,
+    pub shown: Shown,
 }
 
 /// Slices of the rings for things copied before and for projects.
@@ -344,6 +357,7 @@ impl RadialMenu {
             pointer: None,
             opened_at: now,
             keys: [None; 6],
+            shown: Shown::default(),
         }
     }
 
@@ -371,8 +385,12 @@ impl RadialMenu {
         self.selected.is_some()
     }
 
+    fn items(&self) -> Vec<&'static Item> {
+        visible(self.ring, self.shown)
+    }
+
     fn usable(&self, i: usize) -> bool {
-        match items(self.ring)[i].kind {
+        match self.items()[i].kind {
             Kind::Soon => false,
             Kind::Run(Action::Clip(n)) => n < self.clips.len(),
             Kind::Project(n) => n < self.projects.len(),
@@ -381,7 +399,7 @@ impl RadialMenu {
     }
 
     fn first(&self) -> Target {
-        (0..items(self.ring).len()).find(|&i| self.usable(i)).map_or(Target::Hub, Target::Slice)
+        (0..self.items().len()).find(|&i| self.usable(i)).map_or(Target::Hub, Target::Slice)
     }
 
     /// A key was pressed. Unlike clicks this also counts while the ring changes, so
@@ -391,7 +409,7 @@ impl RadialMenu {
             return Outcome::None;
         }
         self.numbers = true;
-        let n = items(self.ring).len();
+        let n = self.items().len();
         match key {
             Nav::Number(i) if i < n && self.usable(i) => {
                 self.selected = Some(Target::Slice(i));
@@ -428,10 +446,10 @@ impl RadialMenu {
     fn towards(&mut self, direction: Vec2) {
         let place = |t: Target| match t {
             Target::Hub => Vec2::ZERO,
-            Target::Slice(i) => Vec2::angled(angle(self.ring, i)) * LABEL,
+            Target::Slice(i) => Vec2::angled(angle(self.items().len(), i)) * LABEL,
         };
         let from = self.selected.map_or(Vec2::ZERO, place);
-        let slices = (0..items(self.ring).len()).filter(|&i| self.usable(i)).map(Target::Slice);
+        let slices = (0..self.items().len()).filter(|&i| self.usable(i)).map(Target::Slice);
         let mut best: Option<(f32, Target)> = None;
         for t in slices.chain([Target::Hub]) {
             let way = place(t) - from;
@@ -454,6 +472,15 @@ impl RadialMenu {
     /// Start at `ring`, with the way back to the first one. `project` is the
     /// one chosen, for the ring that opens it.
     pub fn start_at(&mut self, ring: Ring, project: usize) {
+        // Its option may have been hidden in the meantime.
+        let mut option = ring;
+        while let Some(p) = parent(option).filter(|p| *p != Ring::Main) {
+            option = p;
+        }
+        let is_there = |r: Ring| self.items().iter().any(|it| it.kind == Kind::Open(r));
+        if option != Ring::App && option != self.ring && !is_there(option) {
+            return;
+        }
         (self.ring, self.project) = (ring, project);
         if self.selected.is_some() {
             self.selected = Some(self.first());
@@ -486,7 +513,7 @@ impl RadialMenu {
                 Kind::Project(n) => from == Ring::Project && n == self.project,
                 _ => false,
             };
-            let opened = items(ring).iter().position(|it| leads(it.kind)).filter(|_| !deeper);
+            let opened = self.items().iter().position(|it| leads(it.kind)).filter(|_| !deeper);
             self.selected = Some(match opened {
                 Some(i) => Target::Slice(i),
                 None if from == Ring::App => Target::Hub,
@@ -508,7 +535,7 @@ impl RadialMenu {
 
     /// Open the ring of slice `i`, if it has one.
     fn deeper(&mut self, i: usize, now: f64) {
-        match items(self.ring)[i].kind {
+        match self.items()[i].kind {
             Kind::Open(ring) => self.go(ring, true, now),
             Kind::Project(n) if n < self.projects.len() => {
                 self.project = n;
@@ -543,10 +570,10 @@ impl RadialMenu {
         if r > DISC {
             return None;
         }
-        let width = slice_width(self.ring);
+        let width = slice_width(self.items().len());
         let from_first = (pointer.angle() + FRAC_PI_2 + width / 2.0).rem_euclid(TAU);
         let i = (from_first / width) as usize;
-        Some(Target::Slice(i.min(items(self.ring).len() - 1)))
+        Some(Target::Slice(i.min(self.items().len() - 1)))
     }
 
     /// Advance the menu. Only clicks change something, never hovering.
@@ -577,7 +604,7 @@ impl RadialMenu {
         if !self.usable(i) {
             return Outcome::None;
         }
-        match items(self.ring)[i].kind {
+        match self.items()[i].kind {
             Kind::Open(_) | Kind::Project(_) => {
                 self.deeper(i, now);
                 Outcome::None
@@ -649,7 +676,7 @@ impl RadialMenu {
         let shrunk = full - (full - HUB) * e;
         let bottom = if self.previous.is_none() { grown } else { full };
         circle_shadow(p, c, bottom, 24.0, 0.45 * fade * (bottom / DISC));
-        let own = Own { clips: &self.clips, projects: &self.projects, numbers: self.numbers };
+        let own = Own { clips: &self.clips, projects: &self.projects, numbers: self.numbers, shown: self.shown };
         match self.previous.filter(|_| t < 1.0) {
             None => paint_ring(p, c, self.ring, bottom, fade, &self.glow, own),
             Some((old, true)) => {
@@ -684,16 +711,17 @@ impl RadialMenu {
 fn paint_ring(p: &Painter, c: Pos2, ring: Ring, radius: f32, alpha: f32, glow: &[f32; 8], own: Own) {
     let k = radius / DISC;
     p.circle(c, radius, BASE.gamma_multiply(alpha), Stroke::new(1.0_f32, BASE_EDGE.gamma_multiply(alpha)));
-    let half = slice_width(ring) / 2.0;
+    let items = visible(ring, own.shown);
+    let n = items.len();
+    let half = slice_width(n) / 2.0;
     // Labels keep their size, so they only appear once there is room.
     let text = alpha * ((k - 0.6) / 0.4).clamp(0.0, 1.0);
-    let n = items(ring).len();
-    for (i, it) in items(ring).iter().enumerate() {
-        let middle = angle(ring, i);
+    for (i, it) in items.into_iter().enumerate() {
+        let middle = angle(n, i);
         let soon = it.kind == Kind::Soon;
         let clip = match it.kind {
-            Kind::Run(Action::Clip(n)) => Some(own.clips.get(n).map(Shown::Clip)),
-            Kind::Project(n) => Some(own.projects.get(n).map(Shown::Project)),
+            Kind::Run(Action::Clip(n)) => Some(own.clips.get(n).map(Content::Clip)),
+            Kind::Project(n) => Some(own.projects.get(n).map(Content::Project)),
             _ => None,
         };
         let hot = if soon || matches!(clip, Some(None)) { 0.0 } else { glow[i] };
@@ -726,8 +754,8 @@ fn paint_ring(p: &Painter, c: Pos2, ring: Ring, radius: f32, alpha: f32, glow: &
         }
         if let Some(clip) = clip {
             match clip {
-                Some(Shown::Clip(clip)) => paint_small(p, pos, CLIP_ROOM, clip, label_ink, text),
-                Some(Shown::Project([name, place])) => {
+                Some(Content::Clip(clip)) => paint_small(p, pos, CLIP_ROOM, clip, label_ink, text),
+                Some(Content::Project([name, place])) => {
                     let name = p.layout_job(lines(name, 13.0, label_ink, 84.0, 2, true));
                     let height = name.size().y + 15.0;
                     p.galley(pos - vec2(0.0, height / 2.0), name, label_ink);
@@ -756,9 +784,10 @@ struct Own<'a> {
     clips: &'a [Clip],
     projects: &'a [[String; 2]],
     numbers: bool,
+    shown: Shown,
 }
 
-enum Shown<'a> {
+enum Content<'a> {
     Clip(&'a Clip),
     Project(&'a [String; 2]),
 }
@@ -936,7 +965,7 @@ fn draw_icon(p: &Painter, c: Pos2, icon: Icon, ink: Color32) {
             }
             p.line_segment([body.min + vec2(0.0, 5.0), body.right_top() + vec2(0.0, 5.0)], Stroke::new(1.4_f32, ink));
         }
-        Icon::Docs | Icon::Pdf => {
+        Icon::Notes | Icon::Pdf => {
             let (w, h, fold) = (20.0, 25.0, 7.0);
             let tl = c + vec2(-w / 2.0, -h / 2.0);
             let pts = vec![
@@ -948,7 +977,7 @@ fn draw_icon(p: &Painter, c: Pos2, icon: Icon, ink: Color32) {
             ];
             p.add(PathShape::closed_line(pts, st));
             p.add(Shape::line(vec![tl + vec2(w - fold, 0.0), tl + vec2(w - fold, fold), tl + vec2(w, fold)], st));
-            if icon == Icon::Docs {
+            if icon == Icon::Notes {
                 for (y, len) in [(12.0, 11.0), (16.5, 11.0), (21.0, 7.0)] {
                     p.line_segment([tl + vec2(4.5, y), tl + vec2(4.5 + len, y)], Stroke::new(1.6_f32, ink));
                 }
@@ -1143,6 +1172,12 @@ fn draw_icon(p: &Painter, c: Pos2, icon: Icon, ink: Color32) {
             }
             p.line_segment([r.min + vec2(8.0, 13.5), r.min + vec2(20.0, 13.5)], st);
         }
+        Icon::Switches => {
+            for (y, x) in [(-6.5f32, 5.0f32), (6.5, -5.0)] {
+                rr(p, Rect::from_center_size(c + vec2(0.0, y), vec2(24.0, 10.0)));
+                p.circle_filled(c + vec2(x + x.signum() * 1.5, y), 2.8, ink);
+            }
+        }
         Icon::Power => {
             let pts: Vec<Pos2> = (0..=24)
                 .map(|i| {
@@ -1218,7 +1253,7 @@ mod tests {
 
     fn find(ring: Ring, label: &str) -> Vec2 {
         let i = items(ring).iter().position(|it| it.label == label).unwrap();
-        Vec2::angled(angle(ring, i)) * LABEL
+        Vec2::angled(angle(items(ring).len(), i)) * LABEL
     }
 
     #[test]
@@ -1227,10 +1262,10 @@ mod tests {
             assert!(items(ring).len() <= 8, "glow has 8 slots");
             let m = RadialMenu::new(ring, 0.0);
             for i in 0..items(ring).len() {
-                let near = slice_width(ring) / 2.0 - 0.01;
+                let near = slice_width(items(ring).len()) / 2.0 - 0.01;
                 for a in [-near, 0.0, near] {
                     for r in [HUB + 1.0, LABEL, DISC - 1.0] {
-                        let p = Vec2::angled(angle(ring, i) + a) * r;
+                        let p = Vec2::angled(angle(items(ring).len(), i) + a) * r;
                         assert_eq!(m.target_at(p), Some(Target::Slice(i)), "{ring:?} {i} {a}");
                     }
                 }
@@ -1268,6 +1303,34 @@ mod tests {
         assert_eq!(m.step(1.2, image, true), Outcome::None);
         assert_eq!(m.ring, Ring::Image);
         assert_eq!(m.step(1.6, image, true), Outcome::Chosen(Action::Tool(Tool::Crop)));
+    }
+
+    #[test]
+    fn hidden_options_leave_no_gap() {
+        for (shown, labels) in [
+            ([true, false, false, false, true, true], vec!["Image", "Code", "Notes"]),
+            ([false, false, false, false, true, false], vec!["Code"]),
+        ] {
+            let mut m = ready();
+            m.shown = Shown(shown);
+            assert_eq!(m.items().iter().map(|i| i.label).collect::<Vec<_>>(), labels);
+            let code = labels.iter().position(|l| *l == "Code").unwrap();
+            let at = Vec2::angled(angle(labels.len(), code)) * LABEL;
+            m.step(1.0, Some(at), true);
+            assert_eq!(m.ring, Ring::Code);
+            // The keys count only what is there. Coming back marks it again.
+            m.go_back(2.0);
+            m.use_keys();
+            m.press(Nav::Number(code), 3.0);
+            assert_eq!(m.ring, Ring::Code);
+            m.press(Nav::Back, 4.0);
+            assert_eq!(m.selected, Some(Target::Slice(code)));
+            // The ring used last, when it is hidden now
+            m.start_at(Ring::Video, 0);
+            assert_eq!(m.ring, Ring::Main);
+            m.start_at(Ring::Project, 0);
+            assert_eq!(m.ring, Ring::Project);
+        }
     }
 
     #[test]
@@ -1330,7 +1393,7 @@ mod tests {
         m.step(1.0, Some(find(Ring::Main, "Clipboard")), true);
         assert_eq!(m.ring, Ring::Clipboard);
         assert_eq!(items(Ring::Clipboard).len(), RECENT + 1);
-        let slice = |i| Some(Vec2::angled(angle(Ring::Clipboard, i)) * LABEL);
+        let slice = |i| Some(Vec2::angled(angle(items(Ring::Clipboard).len(), i)) * LABEL);
         assert_eq!(m.step(3.0, slice(0), true), Outcome::Chosen(Action::Clip(0)));
         assert_eq!(m.step(4.0, slice(1), true), Outcome::Chosen(Action::Clip(1)));
         assert_eq!(m.step(5.0, slice(2), true), Outcome::None, "nothing there");
@@ -1344,7 +1407,7 @@ mod tests {
         m.step(1.0, Some(find(Ring::Main, "Code")), true);
         m.step(3.0, Some(find(Ring::Code, "Projects")), true);
         assert_eq!((m.ring, items(m.ring).len()), (Ring::Projects, RECENT + 1));
-        let slice = |i| Some(Vec2::angled(angle(Ring::Projects, i)) * LABEL);
+        let slice = |i| Some(Vec2::angled(angle(items(Ring::Projects).len(), i)) * LABEL);
         m.step(5.0, slice(2), true);
         assert_eq!(m.ring, Ring::Projects, "nothing there");
         m.step(6.0, slice(1), true);
@@ -1396,12 +1459,11 @@ mod tests {
             assert_eq!(m.selected, slice(label), "{key:?}");
         }
         m.press(Nav::Next, 1.0);
-        assert_eq!(m.selected, slice("Image"), "Docs is not there yet");
+        assert_eq!(m.selected, slice("Notes"));
         m.press(Nav::Previous, 1.0);
         assert_eq!(m.selected, slice("Code"));
-        // Nothing to choose above it, so to the center
         m.press(Nav::Up, 1.0);
-        assert_eq!(m.selected, Some(Target::Hub));
+        assert_eq!(m.selected, slice("Notes"));
     }
 
     #[test]
@@ -1441,9 +1503,10 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_options_do_nothing() {
+    fn notes_and_options_can_be_chosen() {
         let mut m = ready();
-        assert_eq!(m.step(1.0, Some(find(Ring::Main, "Docs")), true), Outcome::None);
-        assert_eq!(m.ring, Ring::Main);
+        assert_eq!(m.step(1.0, Some(find(Ring::Main, "Notes")), true), Outcome::Chosen(Action::Notes));
+        m.step(1.0, Some(Vec2::ZERO), true);
+        assert_eq!(m.step(2.0, Some(find(Ring::App, "Options")), true), Outcome::Chosen(Action::Options));
     }
 }

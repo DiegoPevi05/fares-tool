@@ -142,6 +142,14 @@ pub fn cycle<T: PartialEq + Copy>(all: &[T], now: T, back: bool) -> T {
     all[(at + if back { all.len() - 1 } else { 1 }) % all.len()]
 }
 
+/// Fields whose selected text can be read: the usual color is black, like the text.
+pub fn marked<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let before = std::mem::replace(&mut ui.visuals_mut().selection.bg_fill, MARKED);
+    let result = add(ui);
+    ui.visuals_mut().selection.bg_fill = before;
+    result
+}
+
 /// A number that can be typed. Reached with Tab, or with `type_now` at once, typing
 /// replaces what is there.
 pub fn number(ui: &mut Ui, field: egui::DragValue, type_now: bool) -> egui::Response {

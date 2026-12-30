@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "fares-cli"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "clap",
  "fares-core",
@@ -1513,14 +1513,14 @@ dependencies = [
 
 [[package]]
 name = "fares-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "fares-gui"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "eframe",
@@ -1530,6 +1530,7 @@ dependencies = [
  "tool-clipboard",
  "tool-code",
  "tool-image",
+ "tool-notes",
  "tool-pdf",
  "tool-video",
  "windows 0.58.0",
@@ -4088,7 +4089,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tool-clipboard"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "fares-core",
  "image",
@@ -4097,22 +4098,26 @@ dependencies = [
 
 [[package]]
 name = "tool-code"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "windows 0.58.0",
 ]
 
 [[package]]
 name = "tool-image"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "fares-core",
  "image",
 ]
 
 [[package]]
+name = "tool-notes"
+version = "0.3.0"
+
+[[package]]
 name = "tool-pdf"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "fares-core",
  "image",
@@ -4123,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "tool-video"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "fares-core",
  "windows 0.58.0",
